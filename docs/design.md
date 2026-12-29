@@ -59,6 +59,12 @@ Nothing here is built yet. Each section ends with what to test.
 - So every copy also has a near-black step, and the light fades out through about 3%, 1.5% and 0.8% instead of stopping.
 - Below that the quad isn't drawn, and the black back screen shows.
 
+**What this scheme costs the water (§6).** It uses the VDP2 colour calculation that the recommendation above wanted kept free. The two can share it, within limits (register facts from the VDP2 manual, ch. 9 and 12; still to be proved on hardware):
+- **Pixel layout: sprite type 0,** with 3 ratio bits and 11 colour bits. Mixing in RGB sprites (the gouraud hands) takes the top bit as the format flag, which leaves 1 usable priority bit: real or reflection.
+- **RGB sprites always use priority register 0 and ratio register 0.** So register 0 is the full-brightness step, and priority 0 is the real cave.
+- **The water must be nearly black.** Dimmed rock in front of it blends towards the water's own colour, not towards black.
+- **Reflections get the palette copies only.** Under the water the top layer's ratio applies, so their register steps are lost. Spare CRAM could give them about 8 copies instead of 4, unless §2 needs it.
+
 **Decision (Dec 2026): no vignette.** Tried in the simulator: the smooth rings show hard edges, and they lose the register step beneath them, so they only worked with stippling. Dithering on the Saturn is off the table, given its history against the PlayStation. The notes below are kept for reference.
 
 **A vignette as a VDP2 layer.** The VDP2 has no layer with alpha varying per pixel:
@@ -118,9 +124,26 @@ What it can do:
 
 **The risk is popping** when a quad crosses from one version to the next. Hysteresis helps; so would more tilt steps, if VRAM allows.
 
-**Status (Dec 2026):** the first try in the simulator didn't read as normal mapping. It needs more work later; it's not blocking.
+**Status (Dec 2026):** the first try in the simulator didn't read as normal mapping. It gets its own spike (spike 2).
 
-**Test:** in the same PC mock-up. Move the light past a wall and watch for pops.
+**Why the first try failed.** The light-direction maths looks right from reading it. Measured on the three materials:
+- **The held light hardly ever changes the version.** In a straight 2.1 m tunnel, 90% of the wall quads more than 2 m ahead see the light at over 50° off their normal, always from your side. They all sit on the 65° version facing you, so it reads as a fixed texture. Nothing moves, so nothing looks like relief.
+- **The 35° versions are too weak:** shading contrast (std/mean) 0.09–0.14, against 0.12–0.19 in the albedo itself. The 65° ones reach 0.24–0.28.
+- **The relief is too fine.** At 64×64 it's mostly texel-sized cracks, which read as noise at 320×224. There are no big lumps and no cast shadows.
+- **Highlights clip:** 3–9% of the 65° pixels.
+- **Not the palette:** the error from sharing 64 colours is only 5–15% of the image's contrast.
+
+**What to try:**
+1. **Better source relief.** Flatten the albedo, boost the large forms from the height map, and add cast shadows and AO. Leave headroom so highlights don't clip.
+2. **Angles where the light really is.** Tilts nearer 50°, 70° and 80°, and more directions around, instead of 35° and 65°.
+3. **Move the held light.** Hold it out to the side, and let it sway as you walk. A light at the eye hides relief, whatever the texture does.
+4. **Palette normal maps, as the rival to stored versions.** Each texel stores a normal bucket and a shade (say 16 normals × 4 shades = 64 colours). The CPU then works out the palette for a light direction.
+   - One texture instead of 17, and the light can turn smoothly instead of popping.
+   - It costs CRAM: 2048 colours is 32 such palettes, shared between directions, materials and darkness copies. Quads have to share a direction, so that's the thing to test.
+   - No cast shadows, only AO.
+
+**Test:** in the PC mock-up, with one lumpy wall first (light sweeping past), then the tunnel, held and flying. Compare plain, stored versions, palette normal maps and a true per-pixel normal map as the target.
+- **It passes if** you can tell it's on without being told, both walking and with the arrow in flight, and the pops don't distract.
 
 ---
 
@@ -234,7 +257,7 @@ What it can do:
 - **The water has colour calculation on,** so at each water pixel it blends with whatever lies under it:
   - the mirrored cave,
   - or the black back screen where nothing is reflected.
-- This is why §1 recommends palette banks: the colour calculation stays free for the water.
+- The chosen darkening (§1) uses the colour calculation too, so the water has to be nearly black and reflections lose the fine steps. See the limits in §1.
 
 **Costs and catches:**
 - **Reflections double the VDP1 work in rooms with water.** Darkness culling (§1) and drawing reflections only for nearby quads keep it in check.
@@ -331,17 +354,11 @@ This leans towards horror: the moment of darkness after each shot is where the f
 
 ## Spike order
 
-1. **PC look mock-up (numpy).** One cave corridor with:
-   - flat per-quad palette-bank shading,
-   - the 17 normal-map versions,
-   - glints.
-
-   This decides §1, §2 and §7 before any Saturn code. It needs two or three PBR sets chosen.
-2. **Saturn rendering spike:**
-   - palette-bank quads,
-   - sprite priority split under an RBG0 water plane with a mirrored room.
-
-   Check it on real hardware.
-3. **Chunk bake spike:** three chunks, portals, thousands of stratified rays, against a bake of all three together.
-4. **Dynamic light:** per-quad direct light, DDA shadows for the flying arrow, timed on the slave.
-5. **Then the game:** roguelike survival or whatever fits.
+1. **PC darkening mock-up: done** (`tools/sim`). It settled §1.
+2. **Faux normal maps (PC):** §2, on one wall and then the tunnel. Add glints (§7) if it works. It comes before the Saturn rendering because the winner decides the texture format and how VRAM and CRAM are shared out.
+3. **Toolchain:** bring over the build, the bench and `lighting.c` from Christmas Carol. Done when a test disc boots in Mednafen and on the real Saturn. It doesn't depend on 2, so they can run side by side.
+4. **Darkening on the Saturn:** the simulator's tunnel with the texture method from 2, plus one RGB gouraud quad standing in for the hands. Done when it matches the simulator on hardware and we know how many quads fit at 30 fps. VDP1 fill rate is the biggest risk in the project, so build no cave content before this.
+5. **Water:** one flooded room with a pillar and a mirrored copy, on real hardware. Are the limits in §1 acceptable?
+6. **One hand-made cave:** walking, shooting, live direct light, bounce, and grid shadows for the flying arrow, timed on the slave. **Decision point: is shooting your only light fun?**
+7. **Chunks:** three joined by portals, against a bake of all three together.
+8. **Then the game:** creatures, sound, arrows as a resource, random levels. Plan it after 6.
