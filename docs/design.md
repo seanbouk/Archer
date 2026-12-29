@@ -1,0 +1,281 @@
+# Archer: design notes (Dec 2026)
+
+A Saturn game set in a cave system, lit by exactly one light: a flaming arrow nocked in your bow.
+
+- You carry the arrow as a torch.
+- When you shoot it, you watch the light streak away until it hits something and goes out. Then you light another.
+- The genre is undecided. The current lean is a roguelike survival game.
+
+It builds on the radiance lighting from *A Christmas Carol*. Read these first:
+- `C:\Users\Sean\Downloads\Christmas Carol\docs\lighting\README.md`: how it works, what it costs, and lessons learned.
+- The same folder's `ideas.md`, idea 3: the true multiply towards black, the VDP2 facts checked against the manual, and the palette-bank alternative.
+
+Nothing here is built yet. Each section ends with what to test.
+
+---
+
+## 1. Light without gouraud: darken each quad towards black
+
+**The idea.** Drop VDP1 gouraud entirely.
+- Textures hold the colour of the flame at full strength.
+- Each quad is darkened by its brightness, all the way down to true black.
+- This is a true multiply, so texture detail fades in the dark, which gouraud's add never did.
+
+**Two ways to darken a quad.** Both are flat per quad, and both need palette (colour-bank) sprites.
+
+**(a) VDP2 colour calculation against the black back screen.** This is what you described, and the system Sega suggests for depth fog.
+- The sprite's CC bits pick one of **8 ratio registers**, each with 32 steps.
+- So there are 8 levels on screen at once, re-picked every frame to suit the view.
+
+**(b) Darkened palette banks.**
+- CRAM holds N darkened copies of each material's palette, and the quad's colour bank picks one.
+- That gives up to 32 levels or more, limited only by CRAM.
+
+**Recommendation: (b), palette banks.**
+- **The water plane (§6) needs the colour calculation.** Option (a) blends a sprite with whatever is directly beneath it. That's black almost everywhere, but beneath a rock standing in the water it's the water plane. The darkening would then mix in water instead of black.
+- **Banks keep the blend free.** With palette banks, the colour calculation stays available for the water's translucency.
+- **Banks don't have to be grey.** A bank is any precomputed ramp, so the dim end can fall off to a warm orange and then a cold near-black, instead of plain grey.
+- **Free exposure control.** Add a global offset to every quad's bank index, and you have eye adaptation:
+  - With the arrow close to a wall, the near wall doesn't blow out.
+  - When you're standing in the dark, the distant arrow-lit cave reads brighter.
+
+**The cost of banks is CRAM.** It holds 2048 colours.
+- Example: 3 materials × 32 colours × 20 levels = 1920.
+- That leaves room for the flame, the water and the HUD.
+- With so few textures, this fits. Colour depth per material versus number of levels is the trade-off to test.
+
+**A side effect: darkness is free culling.**
+- A quad whose brightness falls below the lowest bank is black, so don't draw it.
+- The cave's far plane is the edge of the light.
+- That's the main VDP1 saving, and you'll need it for the reflections (§6).
+
+**The risk is visible steps between neighbouring quads.**
+- Light varies slowly, so with 20–32 levels it should be fine. It needs testing.
+- Smaller quads near the camera help.
+- So does working out direct light per quad rather than per patch (§3).
+
+**Test:** a PC mock-up first, as Christmas Carol's `texture_samples.py` did. Show a cave corridor with per-quad flat levels at 16, 24 and 32 banks, with 0.5 m and 1 m quads. No Saturn build is needed to judge the look.
+
+---
+
+## 2. Fake normal maps: one texture per light angle
+
+**The idea.**
+1. Take good stone and ground PBR sets (albedo, normal, roughness, AO, height).
+2. Pre-light each one from several directions.
+3. In the game, pick the version that matches where the light is relative to each quad.
+
+**How to render them.** Relight in numpy straight from the PBR maps. No Blender is needed, and it's exact.
+- Light each texture *in texture space*, so the camera is head-on and the image stays a flat texture.
+- The VDP1 does the perspective when it maps the texture onto the quad.
+
+**Which angles.**
+- **Diffuse light depends only on the direction of the light in the quad's own frame,** not on where the camera is. So:
+  - 1 head-on version.
+  - 8 directions × 2 tilts (around 35° and 65° off the normal).
+  - That makes 17 versions per material.
+- **In the game,** each quad has its baked u/v axes. Two dot products with the direction to the light pick the version. That's cheap, done per quad per frame.
+- **Bounced light has no direction.** Quads lit mostly by bounce, far from the arrow, use the head-on (ambient) version.
+- **Normalise every version to the same mean brightness as the flat texture.** The variants should only move light around within the texture; the radiance sets the overall level. This is the same mean-aware rule that Christmas Carol's gouraud lookup table used.
+
+**Memory.**
+- A 64×64 texture at 8 bits is 4 KB, so 17 versions are about 70 KB per material.
+- At 4 bits, it's half that.
+- With 3–4 materials that's about 200–280 KB of VDP1 VRAM (512 KB). Tight, but it fits with so few textures. 4-bit textures or 32×32 versions for the steep tilts give slack.
+- All versions of one material share one palette, quantised together, so the palette banks from §1 apply to every version.
+
+**The risk is popping** when a quad crosses from one version to the next. Hysteresis helps; so would more tilt steps, if VRAM allows.
+
+**Test:** in the same PC mock-up. Move the light past a wall and watch for pops.
+
+---
+
+## 3. A fully dynamic light
+
+**How this differs from Christmas Carol.**
+- There, the candle's shadows were baked for a grid of positions along the walk route.
+- Here the light goes anywhere: carried, then flying.
+- The cave is static, so the radiance links bake as before. Only the direct light has to be computed live.
+
+**Direct light: "find the nearby faces and light them up."** This is your idea, and it's the right one.
+- Each frame, every quad within range of the flame gets I·cos θ / d² at its centre, for sharp falloff.
+- Every patch in range gets the same, which feeds the bounce.
+- The bounce graph carries it on from there, one bounce per sweep.
+
+**Shadows.** One observation saves most of the work:
+- **While the arrow is nocked, the light is about half a metre from your eye.** Anything the light can't reach is almost always hidden from you behind the thing that shadows it.
+- **So skip shadow tests while the arrow is held.** Use distance and angle only, and use the camera view's visibility.
+- **Shadows matter once the arrow is flying.** That's when you're watching it light up distant spaces, and pillars cast long moving shadows.
+  - Then test each lit quad or patch against a coarse occupancy grid of the cave, 0.5–1 m cells, with a 3D DDA walk.
+  - Roughly: 300 rays × ~15 steps is a few milliseconds of one SH-2.
+  - The arrow needs the same grid for collision anyway.
+
+**How fast the light settles.**
+- Direct light is immediate.
+- Bounce follows at about 10–20 sweeps a second.
+- An arrow crossing 20 m in half a second leaves a short glow behind it as the bounce catches up. That probably looks good.
+
+**Test:** on the Saturn, after the chunk spike (§4): the direct-light pass plus DDA shadows, timed on the slave.
+
+---
+
+## 4. A random cave you can bake: prefab chunks with portals
+
+**Yes, chunks work.** This is how many roguelikes build levels (Spelunky's room templates, for example).
+
+**The chunks.**
+- Hand-made or generated offline, each with openings at standard positions and sizes.
+- The game strings them together at random on a grid or graph.
+- Each chunk's radiance is baked on its own, offline.
+
+**Rotating or mirroring a chunk keeps its bake.** Links are relative to the geometry. Caves only rotate about the vertical axis, so that's 8 orientations of each chunk for free. Mirroring also flips the left/right normal-map versions.
+
+**Light across the seams: portals.**
+- Each opening is a virtual node in both chunks:
+  - In chunk A's bake, rays that leave through the opening hit a **portal cluster**.
+  - In chunk B's bake, the same opening is a **portal patch** that gathers light from B.
+- At runtime, B's portal-patch value is A's portal-cluster output, and the other way round.
+- So each opening acts like a window that glows with whatever the far side shows it.
+- Direction is lost through the opening, so make the openings narrow throats, which caves naturally have.
+- **Direct light crosses the seams exactly.** The occupancy grid (§3) is global, so only the bounce is approximated at a seam.
+
+**What runs.**
+- Only the chunk you're in and its neighbours run the bounce. Further chunks are dark anyway.
+- At, say, 400–600 patches × 32 links per chunk, three active chunks are 40–60k links.
+
+**A wilder option: bake on the Saturn during a "descending…" screen.**
+- At 4096 rays a patch, one chunk is about 2M rays.
+- At a guessed 1–2k cycles a ray on two SH-2s, that's tens of seconds. That's too long per chunk, but plausible at 256–512 rays (a few seconds).
+- It would allow truly generated cave shapes rather than prefabs.
+- Park it: prefabs first.
+
+**Test:** three chunks with two throats, baked separately and joined. Check that light leaking through a throat looks right compared with a bake of all three together.
+
+---
+
+## 5. Fidelity and bake budget: the answers
+
+**Was the bounce really that fast? Yes.**
+- **Christmas Carol:** 519 patches and 10,736 links ran at 17–26 sweeps/s on the slave's leftover time.
+- **The prototype,** with the slave dedicated to it, managed about 0.75M links/s.
+- **Archer's budget:** with the slave fully on it at ~10–15 sweeps/s, that's 50–75k links active. Three chunks of about 500 patches is roughly what the CPU allows.
+- **Memory** is 4 bytes a link, so 60k links are 240 KB. The memory notes in ideas.md (8-bit indices and weights) halve that if needed.
+
+**But spend the fidelity on patch size, not reach.**
+- With flat shading per quad, the patch grid *is* what you see, more than it was under gouraud, which smoothed between vertices.
+- Go from 1.6 m patches to about 0.8 m, with a patch roughly per quad or two.
+- Direct light per quad (§3) keeps the falloff near the arrow sharp, whatever the patch size.
+
+**How long did the bake take? About 3 seconds.**
+- That's 519 patches × 256 rays = 133k rays in Blender Python, about 23 µs a ray. The file timestamps of `faces.json` → `levelvis.json` → `bounce.json` show it.
+- The candle-visibility bake took about 13 s more, and Archer doesn't need it.
+
+**More rays: yes, thousands.**
+- **Cost:** 4096 rays a patch for a 600-patch chunk is 2.5M rays, about a minute per chunk in Blender Python. A few dozen chunks take well under an hour, and much less with numpy or Embree, or in parallel.
+- **It matters more now.** Each link is a hit fraction, so its noise is √(p(1−p)/N):
+
+  | Link strength p | 256 rays | 4096 rays |
+  |---|---|---|
+  | 0.1 | ±19% | ±5% |
+  | 0.02 | ±44% | ±11% |
+
+- **Noise shows up as patch-to-patch blotches,** which flat per-quad shading displays more plainly than gouraud did.
+- **Stratified rays** (a jittered grid over the hemisphere) cut the noise further, for nothing.
+- **Keep the 32-link cap for memory and speed.** The extra rays just measure those 32 links properly.
+- **Consider hierarchical clusters,** bigger further away, so faint distant light isn't dropped. See ideas.md idea 1.
+
+---
+
+## 6. A water plane with reflections: VDP2 RBG0
+
+**Yes, it's affordable.**
+- One rotation plane (RBG0) gives an infinite, perspective-correct water floor at no cost to the VDP1.
+- It handles yaw and pitch. The camera doesn't need roll.
+
+**Reflections: draw the cave mirrored below the water, then let the water blend over it.**
+- **Sprite priority splits the framebuffer.** Each palette-sprite pixel carries priority bits:
+  - Mirrored geometry is drawn at a priority *below* RBG0.
+  - Real geometry is drawn *above* it.
+- **Painter's order:** draw the reflections first, then the real cave. Real geometry above the water covers the reflections correctly.
+- **The water has colour calculation on,** so at each water pixel it blends with whatever lies under it:
+  - the mirrored cave,
+  - or the black back screen where nothing is reflected.
+- This is why §1 recommends palette banks: the colour calculation stays free for the water.
+
+**Costs and catches:**
+- **Reflections double the VDP1 work in rooms with water.** Darkness culling (§1) and drawing reflections only for nearby quads keep it in check.
+- **The bake must split faces at each chunk's water height,** so the mirrored copy has no parts below the surface. Water height becomes a chunk property.
+- **The flame reflects too:** a mirrored flame sprite.
+- **The water's own brightness is the open question.** RBG0 can't take the per-quad darkening, so its surface would be evenly lit unless:
+  - it's mostly dark and gets its light from the reflections, or
+  - we find a per-line trick (line colour screen, or coefficient-table line colour). Start with "mostly dark".
+- **Ripples:** scroll or wobble the RBG0 map, or the reflection offsets per line.
+
+**Test:** on the Saturn, and on real hardware early, since priority and colour calculation are where emulators differ. One flooded room with a pillar standing in the water.
+
+---
+
+## 7. Glints on wet walls
+
+**The idea.** Pick out the shiniest, highest spots from each texture (low roughness, high on the height map). Show them as white dots on the nearest wall quads, only where the flame's light would reflect back into your eye.
+
+**Why it's cheap while the arrow is held.**
+- The light sits at your eye, so a glint appears wherever a microfacet faces the camera.
+- That depends only on the quad's angle to you, which is the same choice as the normal-map versions (§2).
+- So **bake a glint mask per version** (17 per material) in the same numpy pass.
+
+**Drawing them.**
+- **Same corners, drawn straight after.** Each glint is a second VDP1 quad with the same four corners as the wall quad, drawn immediately after it. It rasterises identically, so there's no fighting.
+- **Transparent everywhere else.** The mask is texel 0 (transparent) except the glints.
+- **Kept white.** Its palette bank is pure white, not darkened. A few white banks give dim or bright glints with distance from the flame.
+- **Only near quads get one,** within a few metres and brightly lit, so maybe 20–40 extra quads a frame.
+- **They sparkle for free.** As you move, the versions switch and the glints jump between bumps. That's what wet rock does.
+
+**The flying arrow.** The light then isn't at your eye, so pick the mask by the half-vector between eye and light instead. Or start with no glints from the flying arrow at all.
+
+**Test:** in the PC mock-up (as §1 and §2). Judge the look before any Saturn work.
+
+---
+
+## 8. Things to add (the "am I missing owt?" list)
+
+- **Your hands, the bow and the flame:** first-person sprites at full brightness on a bank of their own. The flame flickers, so modulate the light's intensity with it, which is cheap and adds a lot.
+- **The moment of darkness** after a shot is gameplay:
+  - Shooting is scouting: you see ahead, then you're blind until the arrow lands.
+  - Arrows are a survival resource.
+  - Something in the dark can use that moment.
+- **Creatures** sample the radiance where they stand (nearest patch) for their palette bank. Their eyes are unlit, full-bright pixels that glint in the dark.
+- **Exposure:** the global bank offset from §1.
+- **Collision:**
+  - Walking needs floor heights per chunk; caves have uneven floors.
+  - The arrow uses the occupancy grid from §3.
+- **Streaming:** chunks load from CD with their links. Two megabytes of work RAM holds a floor of chunks if links stay compact.
+- **Sound:** fire crackle on the arrow, the bowstring, drips, cave tone. Where the BBC library is used, keep it out of the repo, as Christmas Carol did.
+- **PBR sources:** Poly Haven and ambientCG are CC0, so they're safe for a public repo.
+  - Keep the raw 2K/4K downloads git-ignored for size, with a fetch script.
+  - Commit only the small generated versions.
+- **Reuse from Christmas Carol:**
+  - The SH-2 toolchain and `build.sh`.
+  - The bench screenshot harness and the Mednafen setup.
+  - `src/lighting/lighting.c` (portable fixed point).
+  - The itch web page and the disc zip.
+  - The lessons: no barrel shifter, and test on hardware via the Satiator.
+
+---
+
+## Spike order
+
+1. **PC look mock-up (numpy).** One cave corridor with:
+   - flat per-quad palette-bank shading,
+   - the 17 normal-map versions,
+   - glints.
+
+   This decides §1, §2 and §7 before any Saturn code. It needs two or three PBR sets chosen.
+2. **Saturn rendering spike:**
+   - palette-bank quads,
+   - sprite priority split under an RBG0 water plane with a mirrored room.
+
+   Check it on real hardware.
+3. **Chunk bake spike:** three chunks, portals, thousands of stratified rays, against a bake of all three together.
+4. **Dynamic light:** per-quad direct light, DDA shadows for the flying arrow, timed on the slave.
+5. **Then the game:** roguelike survival or whatever fits.

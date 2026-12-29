@@ -1,0 +1,19 @@
+build/
+out/
+private/
+__pycache__/
+*.pyc
+
+# Saturn build products
+*.elf
+*.bin
+*.iso
+*.cue
+*.map
+*.o
+*.d
+saturn/*/gen/
+saturn/*/cd/*.DAT
+
+# Raw PBR downloads (fetched by script; only the small generated versions are committed)
+assets/pbr/raw/
