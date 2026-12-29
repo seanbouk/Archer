@@ -59,6 +59,8 @@ Nothing here is built yet. Each section ends with what to test.
 - So every copy also has a near-black step, and the light fades out through about 3%, 1.5% and 0.8% instead of stopping.
 - Below that the quad isn't drawn, and the black back screen shows.
 
+**Decision (Dec 2026): no vignette.** Tried in the simulator: the smooth rings show hard edges, and they lose the register step beneath them, so they only worked with stippling. Dithering on the Saturn is off the table, given its history against the PlayStation. The notes below are kept for reference.
+
 **A vignette as a VDP2 layer.** The VDP2 has no layer with alpha varying per pixel:
 - A layer's blend ratio is one value for the whole layer.
 - Per-dot colour calculation is only on or off.
