@@ -21,6 +21,13 @@ Nothing here is built yet. Each section ends with what to test.
 - Each quad is darkened by its brightness, all the way down to true black.
 - This is a true multiply, so texture detail fades in the dark, which gouraud's add never did.
 
+**Why the darkening must ride in the pixels.**
+- The radiance data and each quad's link to it live on the CPUs, in our own structures, and compute a brightness per quad each frame.
+- But the VDP2 never sees quads. It only sees the VDP1's 16-bit framebuffer pixels, so the level has to be in those 16 bits.
+- RGB pixels (15-bit 5:5:5) carry no selector: they all share sprite ratio register 0, one level for everything.
+- So a per-quad level means palette sprites. The CPU writes one word per quad per frame into the VDP1 command table: its colour bank. That word holds the bank, the CC bits, or both, and every pixel of the quad then carries them.
+- There's no 24-bit VDP1 mode. But CRAM mode 2 holds 1024 colours at 8:8:8, so the palettes can be 24-bit, which gives smoother dark ramps than 5 bits a channel. It halves the colour count, so it's a trade-off to test.
+
 **Two ways to darken a quad.** Both are flat per quad, and both need palette (colour-bank) sprites.
 
 **(a) VDP2 colour calculation against the black back screen.** This is what you described, and the system Sega suggests for depth fog.
