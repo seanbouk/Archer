@@ -53,7 +53,21 @@ Nothing here is built yet. Each section ends with what to test.
 
 **A hybrid is possible.** Use palette banks for coarse steps and the 8 ratio registers for fine steps between them, on quads with no water behind them.
 
-**A vignette** hides step granularity at the edges. Fold it into each quad's level by its distance from the screen centre, for free.
+**Chosen after the simulator (`tools/sim`), Dec 2026: halving copies plus a near-black register.**
+- 2 copy bits pick a palette copy at 100, 50, 25 or 12.5%.
+- 3 CC bits pick a register: 7 registers step evenly through one halving, and register 8 is set to about 2/32.
+- So every copy also has a near-black step, and the light fades out through about 3%, 1.5% and 0.8% instead of stopping.
+- Below that the quad isn't drawn, and the black back screen shows.
+
+**A vignette as a VDP2 layer.** The VDP2 has no layer with alpha varying per pixel:
+- A layer's blend ratio is one value for the whole layer.
+- Per-dot colour calculation is only on or off.
+- Only the top two layers blend.
+
+What it can do:
+- **(a) A stippled black layer on a spare NBG layer, with no colour calculation.** Dots get denser towards the edges. Where a dot is opaque it shows black; where it's transparent, the sprite stays the top layer, so its own darkening still works. A CRT blurs the stipple into a soft fade. This is the best fit.
+- **(b) A black NBG layer at one ratio, limited to a ring by an ellipse-shaped line window.** It's smooth, but inside the ring the sprites lose their register darkening (only the top two layers blend), so only the coarse palette copy survives there. It's one strength only.
+- **(c) Folding it into each quad's level.** It's free, but flat per quad, so it doesn't read as a vignette. The simulator showed that.
 
 **The cost of banks is CRAM.** It holds 2048 colours.
 - Example: 3 materials × 32 colours × 20 levels = 1920.
@@ -101,6 +115,8 @@ Nothing here is built yet. Each section ends with what to test.
 - All versions of one material share one palette, quantised together, so the palette banks from §1 apply to every version.
 
 **The risk is popping** when a quad crosses from one version to the next. Hysteresis helps; so would more tilt steps, if VRAM allows.
+
+**Status (Dec 2026):** the first try in the simulator didn't read as normal mapping. It needs more work later; it's not blocking.
 
 **Test:** in the same PC mock-up. Move the light past a wall and watch for pops.
 
