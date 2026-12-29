@@ -24,8 +24,9 @@ Nothing here is built yet. Each section ends with what to test.
 **Two ways to darken a quad.** Both are flat per quad, and both need palette (colour-bank) sprites.
 
 **(a) VDP2 colour calculation against the black back screen.** This is what you described, and the system Sega suggests for depth fog.
-- The sprite's CC bits pick one of **8 ratio registers**, each with 32 steps.
-- So there are 8 levels on screen at once, re-picked every frame to suit the view.
+- The ratio has 32 steps. But a quad doesn't carry a ratio: its CC bits (at most 3) pick one of **8 ratio registers**, and each register holds one of the 32 steps.
+- So all 32 levels are available, but only 8 at once. Re-pick the 8 every frame to suit the view.
+- Rewriting the registers between scanlines (an H-blank interrupt or SCU DMA) would allow 8 per band of lines. That's fiddly, so keep it in reserve.
 
 **(b) Darkened palette banks.**
 - CRAM holds N darkened copies of each material's palette, and the quad's colour bank picks one.
@@ -38,6 +39,14 @@ Nothing here is built yet. Each section ends with what to test.
 - **Free exposure control.** Add a global offset to every quad's bank index, and you have eye adaptation:
   - With the arrow close to a wall, the near wall doesn't blow out.
   - When you're standing in the dark, the distant arrow-lit cave reads brighter.
+
+**Banks don't multiply with the angle versions (§2).**
+- The versions live in VDP1 VRAM. The palettes live in CRAM, on the VDP2.
+- All 17 versions of a material share one palette, so the banks cost CRAM per *material*, not per version.
+
+**A hybrid is possible.** Use palette banks for coarse steps and the 8 ratio registers for fine steps between them, on quads with no water behind them.
+
+**A vignette** hides step granularity at the edges. Fold it into each quad's level by its distance from the screen centre, for free.
 
 **The cost of banks is CRAM.** It holds 2048 colours.
 - Example: 3 materials × 32 colours × 20 levels = 1920.
@@ -239,7 +248,11 @@ Nothing here is built yet. Each section ends with what to test.
 
 ## 8. Things to add (the "am I missing owt?" list)
 
-- **Your hands, the bow and the flame:** first-person sprites at full brightness on a bank of their own. The flame flickers, so modulate the light's intensity with it, which is cheap and adds a lot.
+- **3D hands and bow, lit properly.**
+  - **While nocked:** the arrow's position relative to the hands never changes. So bake their lighting from it completely, self-shadowing included, and scale it by the flame's flicker.
+  - **Once shot:** fade to the radiance around you, read as an ambient cube from the nearby clusters, as Christmas Carol's arm did. It goes dark fast.
+  - **The hands can keep gouraud.** They can be RGB sprites with gouraud, even though the cave uses palette banks. Smooth shading goes where it shows most, right in front of you.
+  - **The flame:** full brightness on a bank of its own. Its flicker drives the light's intensity, which is cheap and adds a lot.
 - **The moment of darkness** after a shot is gameplay:
   - Shooting is scouting: you see ahead, then you're blind until the arrow lands.
   - Arrows are a survival resource.
@@ -260,6 +273,34 @@ Nothing here is built yet. Each section ends with what to test.
   - `src/lighting/lighting.c` (portable fixed point).
   - The itch web page and the disc zip.
   - The lessons: no barrel shifter, and test on hardware via the Satiator.
+
+---
+
+## 9. What's hunting you: things on the walls
+
+This leans towards horror: the moment of darkness after each shot is where the fear comes from.
+
+**Spiders, or something like them, crawling on the walls.**
+- **Lighting for nothing.** A creature on a wall takes its brightness from the patch it's on. It's also oriented by that wall's normal, so it can even use the same angle versions as the wall.
+- **Eyes** are unlit, full-bright pixels: they show in total darkness and glint in the light.
+- **Fear of the light is a natural rule.** They avoid lit patches, which the game already knows. They close in after a shot, and the next arrow drives them back.
+
+## 10. Sound through the same graph
+
+**Yes, the radiance graph can carry sound.** This is a known technique (acoustic radiosity), and the links already encode which surfaces can "hear" which.
+
+**Volume round corners.**
+- **Reciprocity: one pass serves every sound.** Inject "sound" at the *listener's* patches and propagate it a few sweeps. Each source's volume is then the value at its own patch, so one pass serves every spider at once.
+- **Direction:** the neighbouring cluster or throat that delivers the most energy says where a sound is coming from, which gives the pan.
+- **Cost:** it can run on clusters only, a few times a second, sharing the slave with the light.
+
+**Echo and reverb.**
+- **The bake gives the room size for free.** The average ray length around each patch is the local mean free path, which the bake measures anyway.
+- **Sabine's rule** turns that into a reverb time per area (RT60 ≈ 0.16·V / (S·α), with the mean free path ≈ 4V/S).
+- **Wetter surfaces mean longer reverb.** Rock absorbs little, so α can be per material.
+- **The Saturn's sound chip (SCSP) has a DSP that runs reverb and echo programs.** Blend its parameters as you move between chunks: tight tunnels sound dry and close, big caverns ring.
+
+**Why it matters here.** In the dark, you'll hear the things before you see them. Sound is half the horror.
 
 ---
 
