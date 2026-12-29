@@ -91,6 +91,13 @@ kbd{font:inherit;font-size:13px;border:1px solid var(--line);border-radius:4px;p
     <option value="15">15-bit: 2048 colours, 5 bits a channel</option>
     <option value="24">24-bit: 1024 colours, 8 bits a channel</option>
   </select>
+  <label for="vmode">Vignette (VDP2 layers)</label>
+  <select id="vmode">
+    <option value="off">Off</option>
+    <option value="rings">Two smooth rings (2 layers, 2 windows)</option>
+    <option value="both">Two rings, stippled edges (3 layers)</option>
+    <option value="stip">Stipple only (1 layer)</option>
+  </select>
   <label for="wall">Wall texture</label>
   <select id="wall">
     <option value="0">cliff_side: layered rock</option>
@@ -101,7 +108,7 @@ kbd{font:inherit;font-size:13px;border:1px solid var(--line);border-radius:4px;p
     <div><label for="bounce">Bounce</label><input type="range" id="bounce" min="0" max="2" step="0.05" value="1"></div>
   </div>
   <div class="row">
-    <div><label for="vig">Vignette</label><input type="range" id="vig" min="0" max="1" step="0.05" value="0"></div>
+    <div><label for="vig">Vignette strength</label><input type="range" id="vig" min="0" max="1" step="0.05" value="0.6"></div>
     <div><label for="pos">Walk</label><input type="range" id="pos" min="1" max="40" step="0.1" value="2"></div>
   </div>
   <label class="check"><input type="checkbox" id="vers" checked> Angle versions (fake normal maps)</label>
@@ -123,6 +130,7 @@ kbd{font:inherit;font-size:13px;border:1px solid var(--line);border-radius:4px;p
     <p data-s="banks">32 darker copies of every palette and no registers. Any quad can take any of 32 levels, but 32 copies × 64 colours × 2 materials is 4096 colours: <strong>twice what CRAM holds</strong>. It would need 32-colour textures, or one material.</p>
     <p data-s="flat">Each quad flat-lit, with no limit on levels. This is the best any per-quad scheme can do; the faceting you see here is the cost of dropping gouraud, not of the bits.</p>
     <p data-s="smooth">Per-pixel lighting, smoothly blended between vertices. The Saturn can't do this as a multiply. It's here to compare against.</p>
+    <p class="small">Vignette: the rings are black VDP2 layers at one blend ratio each (outer 70%, inner 35% of the strength, in 1/32 steps), limited by the two ellipse windows. Only the top two layers blend, so under a ring the quads lose their register step and keep only their palette copy. The stipple is a layer of opaque black dots with no blending; a CRT would blur it into a soft fade. The flame is drawn above the vignette, as a sprite with higher priority would be.</p>
     <p class="small">The VDP2 blends a sprite pixel with the black back screen at (32−r)/32. CRAM colours are rounded to 5 bits a channel in 15-bit mode before blending, which is why the darkest copies crush to black sooner there. Bounce light is a small radiosity solve between quads, one gather a frame, like the Saturn's sweeps. Light is shadowed by the tunnel's bends.</p>
   </div>
 </section>
@@ -151,11 +159,6 @@ const LEN = 44, SIDES = 12, STEP = 1;
 const cx = z => 1.8 * Math.sin(z * 0.11), cy = z => 0.4 * Math.sin(z * 0.07 + 1);
 const R = (z, a) => 2.1 + 0.35 * Math.sin(1.7 * a + 0.5 * z) + 0.25 * Math.sin(3 * a - 0.9 * z + 1.3) + 0.15 * Math.sin(5 * a + 1.7 * z) + 0.4 * Math.sin(0.35 * z);
 const floorY = z => cy(z) - 1.25 - 0.1 * Math.sin(0.7 * z);
-const inside = (x, y, z) => {
-  if (z < 0.05 || z > LEN - 0.05 || y < floorY(z) + 0.03) return false;
-  const dx = x - cx(z), dy = y - cy(z);
-  return Math.hypot(dx, dy) < R(z, Math.atan2(dy, dx)) - 0.06;
-};
 const V = [];
 const vert = (x, y, z) => (V.push([x, y, z]), V.length - 1);
 const ring = [];
@@ -167,6 +170,20 @@ for (let k = 0; k <= LEN / STEP; k++) {
   }
   ring.push(r);
 }
+// inside the tunnel as drawn (the ring polygons, blended between rings), at least 5 cm from any wall
+function inside(x, y, z) {
+  if (z < 0.05 || z > LEN - 0.05) return false;
+  const k = Math.min(ring.length - 2, Math.floor(z / STEP)), f = z / STEP - k;
+  const P = ring[k].map((v, i) => { const a = V[v], b = V[ring[k + 1][i]]; return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]; });
+  let inPoly = false, md = 1e9;
+  for (let i = 0, j = P.length - 1; i < P.length; j = i++) {
+    const [xi, yi] = P[i], [xj, yj] = P[j];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inPoly = !inPoly;
+    const ex = xj - xi, ey = yj - yi, t = Math.max(0, Math.min(1, ((x - xi) * ex + (y - yi) * ey) / (ex * ex + ey * ey || 1)));
+    md = Math.min(md, Math.hypot(x - xi - ex * t, y - yi - ey * t));
+  }
+  return inPoly && md > 0.05;
+}
 const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -176,10 +193,13 @@ function quad(c, axisPt) {
   // c: 4 vertex ids, tex top-left, top-right, bottom-right, bottom-left
   const p = c.map(i => V[i]);
   const cen = [0, 1, 2].map(j => (p[0][j] + p[1][j] + p[2][j] + p[3][j]) / 4);
-  let t = norm(sub(p[1], p[0])), u = norm(sub(p[0], p[3]));
-  let n = norm(cross(t, u));
+  // facing from the diagonals: the average over a skewed quad, not one corner's
+  let t = norm(sub(p[1], p[0]));
+  let n = norm(cross(sub(p[2], p[0]), sub(p[1], p[3])));
+  if (dot(n, cross(t, sub(p[0], p[3]))) < 0) n = [-n[0], -n[1], -n[2]];
   if (dot(n, sub(axisPt(cen), cen)) < 0) { c = [c[1], c[0], c[3], c[2]]; t = [-t[0], -t[1], -t[2]]; n = [-n[0], -n[1], -n[2]]; }
   const area = 0.5 * (Math.hypot(...cross(sub(p[2], p[0]), sub(p[1], p[0]))) + Math.hypot(...cross(sub(p[3], p[0]), sub(p[2], p[0]))));
+  t = norm(sub(t, n.map(x => x * dot(t, n))));
   u = norm(cross(n, t));
   Q.push({c, cen, n, t, u, area: Math.max(area, 0.05), mat: n[1] > 0.7 ? 1 : 0});
 }
@@ -227,7 +247,7 @@ const lvl = new Float32Array(NQ), ver = new Uint8Array(NQ), tq = new Float32Arra
 const RHO = 0.45;
 const opt = {};
 function readOpts() {
-  for (const k of ['scheme', 'floor', 'cram', 'wall']) opt[k] = $(k).value;
+  for (const k of ['scheme', 'floor', 'cram', 'wall', 'vmode']) opt[k] = $(k).value;
   for (const k of ['exp', 'bounce', 'vig', 'pos']) opt[k] = +$(k).value;
   for (const k of ['vers', 'flick', 'levels', 'auto']) opt[k] = $(k).checked;
   S.z = opt.pos;
@@ -400,11 +420,13 @@ function tri(a, b, c, tex, off, lut, smoothPal) {
         const br = Math.min(1, w0 * a.b + w1 * b.b + w2 * c.b), o = ti * 3;
         px[y * W + x] = 0xff000000 | ((smoothPal[o + 2] * br) << 16) | ((smoothPal[o + 1] * br) << 8) | (smoothPal[o] * br);
       } else px[y * W + x] = lut[ti];
+      regBuf[y * W + x] = curReg;
     }
   }
 }
 const UV = [[0, 0], [TS, 0], [TS, TS], [0, TS]];
-const lut = new Uint32Array(64);
+const lut = new Uint32Array(64), regBuf = new Float32Array(W * H);
+let curReg = 1;
 const levelCol = v => { // false colour for a level 0..1 (log)
   const f = Math.max(0, Math.min(1, 1 + Math.log2(Math.max(v, 1e-3)) / 8));
   const h = 260 - 260 * f, l = 0.25 + 0.4 * f;
@@ -416,17 +438,9 @@ const levelCol = v => { // false colour for a level 0..1 (log)
 let usedLv = new Set(), stat = {};
 function render() {
   px.fill(0xff000000);
-  const vig = opt.vig;
-  // per-quad target brightness
+  regBuf.fill(1);
   const cs = Q.map(q => toCam(q.cen));
-  for (let i = 0; i < NQ; i++) {
-    let t = B[i] * opt.exp;
-    if (vig > 0 && cs[i][2] > 0.1) {
-      const sx = FX * cs[i][0] / cs[i][2] / 160, sy = FY * cs[i][1] / cs[i][2] / 112;
-      t *= Math.max(0, 1 - vig * 0.7 * (sx * sx + sy * sy));
-    }
-    tq[i] = Math.min(1, t);
-  }
+  for (let i = 0; i < NQ; i++) tq[i] = Math.min(1, B[i] * opt.exp);
   // overlay-only: re-pick the 8 registers from what's in view
   if (opt.scheme === 'over') {
     const vis = [];
@@ -449,6 +463,7 @@ function render() {
     const q = Q[i], m = q.mat === 1 ? 1 : +opt.wall, mat = mats[m];
     const off = ver[i] * TS * TS;
     let smoothPal = null;
+    curReg = 1;
     if (opt.levels) {
       const lv = continuous() ? tq[i] : (() => { const p = pick(tq[i]); return p < 0 ? 0 : L[p].v; })();
       if (!continuous() && pick(tq[i]) < 0) { culled++; continue; }
@@ -462,6 +477,7 @@ function render() {
       if (p < 0) { culled++; continue; }
       const l = L[p], c = cram[m][l.ci], r = regs[l.ri];
       usedLv.add(Math.round(l.v * 1e4));
+      curReg = r;
       for (let k = 0; k < 64; k++) lut[k] = 0xff000000 | ((c[k * 3 + 2] * r) << 16) | ((c[k * 3 + 1] * r) << 8) | (c[k * 3] * r);
     }
     const pts = q.c.map((v, j) => { const p = toCam(V[v]); return {x: p[0], y: p[1], z: p[2], u: UV[j][0], v: UV[j][1], b: vb ? vb[v] : 0}; });
@@ -471,9 +487,41 @@ function render() {
     for (let j = 1; j < cp.length - 1; j++) tri(cp[0], cp[j], cp[j + 1], mat.idx, off, lut, smoothPal);
     drawn++;
   }
+  vignette();
   flame();
   ctx.putImageData(img, 0, 0);
   stat = {drawn, culled};
+}
+// ---- VDP2 vignette ----
+// Rings: black NBG layers, one blend ratio each, limited by two ellipse line windows
+// (outer ring: outside W0; inner ring: inside W0 and outside W1). Only the top two layers blend,
+// so under a ring the sprite's own register step is lost and only its palette copy remains.
+// Stipple: opaque black dots on a layer with no colour calculation (ordered dither).
+const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map(v => (v + 0.5) / 16);
+const R1 = 0.72, R0 = 0.98, BAND = 0.16;
+const rad = new Float32Array(W * H);
+for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) rad[y * W + x] = Math.hypot((x + 0.5 - 160) / 160, (y + 0.5 - 112) / 112);
+const ramp = (a, b, v) => Math.max(0, Math.min(1, (v - a) / (b - a)));
+function vignette() {
+  const m = opt.vmode, s = opt.vig;
+  if (m === 'off' || s <= 0) return;
+  const rings = m === 'rings' || m === 'both', dots = m === 'both' || m === 'stip';
+  const aIn = Math.round(s * 0.35 * 32) / 32, aOut = Math.round(s * 0.7 * 32) / 32;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x, r = rad[i], o = i * 4;
+    let a = 0, d = 0;
+    if (rings) a = r >= R0 ? aOut : r >= R1 ? aIn : 0;
+    if (m === 'both') {
+      // dots just inside each window edge, ramping up to the next ring's average darkness
+      if (r < R1) d = aIn * ramp(R1 - BAND, R1, r);
+      else if (r < R0) d = (aOut - aIn) / (1 - aIn) * ramp(R0 - BAND, R0, r);
+    } else if (m === 'stip') d = Math.min(0.9, s * ramp(0.5, 1.3, r));
+    if (d > 0 && BAYER[(y & 3) * 4 + (x & 3)] < d) { px[i] = 0xff000000; continue; }
+    if (a > 0) {
+      const k = (1 - a) / regBuf[i];
+      px8[o] = Math.min(255, px8[o] * k); px8[o + 1] = Math.min(255, px8[o + 1] * k); px8[o + 2] = Math.min(255, px8[o + 2] * k);
+    }
+  }
 }
 function glow(sx, sy, rad, k) {
   const r2 = rad * rad;
