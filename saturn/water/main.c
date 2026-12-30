@@ -7,15 +7,19 @@
  *            on the water: each 25 cm cell of the plane picks one of 16 brightnesses.
  *   slave  - sweeps the bounce, for ever.
  *
- * Two ways to darken a quad (B swaps them):
+ * Four ways to darken a quad (B goes round them):
  *   SHARED   - spike 4's: 4 palette copies x 8 colour-calculation ratios. The water needs the colour
  *              calculation too, so reflections get the 4 copies only, and dim rock lets water through.
- *   PALETTES - 16-colour textures and 31 palette copies. Colour calculation is the water's alone.
+ *   PAL 31   - 16-colour textures and 31 palette copies. Colour calculation is the water's alone.
+ *   PAL 55   - the same with 55, to see whether finer steps show.
+ *   GOURAUD  - the same 31, laid out so that a pixel's low 5 bits are its brightness. Gouraud adds to those
+ *              bits, so it slides from palette to palette across the quad. Sega's manual doesn't promise what
+ *              gouraud does to palette pixels: Mednafen does it, the real chip has to be tried.
  *
  * Up/down walk, left/right turn, L/R shoulder look up/down, A or C shoot, X water plane on/off,
  * Z detail, START hides the text, Y surveys (looks round from six places at all four details).
  * Test builds: VIEW=0..5 (stand still in a survey place), HOLD_YAW, HOLD_PITCH (4096ths), DETAIL=0..3,
- * PALETTES=0/1, WATER=0/1, AUTO_SHOOT, AUTO_TURN, NO_HUD, SURVEY,
+ * MODE=0..3, WATER=0/1, AUTO_SHOOT, AUTO_TURN, NO_HUD, SURVEY,
  * SYNC_TEST, WIPE_TEST, NO_WIPE.
  */
 #include <yaul.h>
@@ -32,11 +36,10 @@
 #define EDGE_Y 471
 #define NEAR_Z 123              /* 0.12 m, Q10 */
 
-/* colour RAM: water 0-255 (16 brightnesses x 16), scheme A 256-767, flat colours 768-, scheme B 1024-2015,
- * and the text's 16 at 2032 */
-#define CRAM_A 256
-#define CRAM_FLAT 768
-#define CRAM_B 1024
+/* colour RAM: water 0-255 (16 brightnesses x 16), the rock from 256 (loaded for the mode), flat colours, and
+ * the text's 16 at 2032 */
+#define CRAM_ROCK 256
+#define CRAM_FLAT 2016
 #define BLACK CRAM_FLAT
 
 #define NBUCKETS 384            /* 12.5 cm of depth each; one set for the reflection, one for the room */
@@ -60,8 +63,9 @@
 #ifndef DETAIL
 #define DETAIL 2
 #endif
-#ifndef PALETTES
-#define PALETTES 1
+enum { SHARED, PAL31, PAL55, GOURAUD, MODES };
+#ifndef MODE
+#define MODE GOURAUD
 #endif
 #ifndef WATER
 #define WATER 1
@@ -94,14 +98,17 @@ static vdp1_cmdt_list_t _list = { .cmdts = _cmdts, .count = 0 };
 static vdp1_vram_partitions_t _vram;
 static uint16_t _head[2][NBUCKETS], _tail[2][NBUCKETS];
 static uint32_t _ncmd, _ndark, _nunder, _nblack;
-static uint16_t _w_ctrl, _w_pmod, _w_poly, _tex0[2];
+static uint16_t _w_ctrl, _w_pmod, _w_poly, _w_flat, _tex0[2], _lut0, _grd0;
+static uint32_t _gt[MAX_CMDS][2];       /* a gouraud table a command */
+static uint16_t _sdir[WT_SHADES], _sbnc[WT_SHADES];     /* light at the corners: the arrow's, the bounce */
 static vert_t _v[2][WT_VERTS];  /* the room, the reflection */
 
 static vec_t _cam, _light, _vel, _light_cam[2];
 static int32_t _s14, _c14, _sp14, _cp14;        /* the camera's heading and tilt (down is positive), Q28 */
 static uint32_t _bright;        /* the flame, Q8 */
 static uint32_t _detail = DETAIL;
-static bool _palettes = PALETTES, _water = WATER;
+static uint32_t _mode = MODE;
+static bool _water = WATER;
 static uint32_t _time;
 
 static uint32_t _coeff[224], _param[24];        /* the plane, for the picture being drawn */
@@ -164,6 +171,19 @@ _light_patches(void)
     for (uint32_t q = 0; q < WT_QUADS; q++, c += 3, n += 3) {
         const uint32_t e = _arrow(n[0], n[1], n[2], _light.x - c[0], _light.y - c[1], _light.z - c[2]);
         _direct[q] = (int16_t)(e > 32767 ? 32767 : e);
+    }
+}
+
+/* The same at every corner, for gouraud. */
+static void
+_light_corners(void)
+{
+    const int16_t *c = wt_spos, *n = wt_snrm;
+    const uint16_t *k = wt_snear;
+    for (uint32_t i = 0; i < WT_SHADES; i++, c += 3, n += 3, k += 4) {
+        const uint32_t e = _arrow(n[0], n[1], n[2], _light.x - c[0], _light.y - c[1], _light.z - c[2]);
+        _sdir[i] = (uint16_t)(e > 32767 ? 32767 : e);
+        _sbnc[i] = (uint16_t)((uint32_t)(_indirect[k[0]] + _indirect[k[1]] + _indirect[k[2]] + _indirect[k[3]]) >> 2);
     }
 }
 
@@ -286,7 +306,7 @@ _regs_set(void)
 {
     vdp2_ioregs_t * const r = vdp2_regs_get();
     r->bgon = (uint16_t)((r->bgon & ~0x1010) | (_water ? 0x0010 : 0));
-    r->ccctl = (uint16_t)((r->ccctl & ~0x0050) | 0x0010 | (_palettes ? 0 : 0x0040));
+    r->ccctl = (uint16_t)((r->ccctl & ~0x0050) | 0x0010 | (_mode == SHARED ? 0x0040 : 0));
 }
 
 /* ------------------------------------------------------------------ drawing */
@@ -373,25 +393,6 @@ _cmd(uint32_t under, uint32_t bk)
     return m;
 }
 
-static inline __always_inline void
-_emit(const vert_t *a, const vert_t *b, const vert_t *c, const vert_t *d, uint32_t tex, uint32_t size, uint32_t colr)
-{
-    if (_ncmd >= MAX_CMDS - 16) return;
-    const bool under = (colr & UNDER) != 0;
-    vdp1_cmdt_t * const m = _cmd(under, (uint32_t)(a->z + b->z + c->z + d->z) >> 9);
-    m->cmd_pmod = _w_pmod;
-    m->cmd_colr = (uint16_t)colr;
-    if (size) {
-        m->cmd_ctrl = _w_ctrl;
-        m->cmd_srca = (uint16_t)(_palettes ? _tex0[1] + (tex >> 4) : _tex0[0] + (tex >> 3));
-        m->cmd_size = (uint16_t)(size >> 3 << 8 | size);
-    } else m->cmd_ctrl = _w_poly;
-    m->cmd_xa = a->sx; m->cmd_ya = a->sy;
-    m->cmd_xb = b->sx; m->cmd_yb = b->sy;
-    m->cmd_xc = c->sx; m->cmd_yc = c->sy;
-    m->cmd_xd = d->sx; m->cmd_yd = d->sy;
-}
-
 /* what the pass being built uses: the room or its reflection */
 static struct {
     const vert_t *v;
@@ -405,6 +406,44 @@ _level_of(uint32_t light)
 {
     light >>= 2;
     return _p.level[light > 1024 ? 1024 : light];
+}
+
+static inline uint8_t
+_smooth_of(uint32_t light)
+{
+    light >>= 2;
+    return wt_level_g[light > 1024 ? 1024 : light];
+}
+
+static inline __always_inline vdp1_cmdt_t *
+_emit(const vert_t *a, const vert_t *b, const vert_t *c, const vert_t *d, uint32_t tex, uint32_t size, uint32_t colr)
+{
+    if (_ncmd >= MAX_CMDS - 16) return &_cmdts[MAX_CMDS - 1];
+    vdp1_cmdt_t * const m = _cmd(_p.bits != 0, (uint32_t)(a->z + b->z + c->z + d->z) >> 9);
+    m->cmd_colr = (uint16_t)colr;
+    if (size) {
+        m->cmd_pmod = _w_pmod;
+        m->cmd_ctrl = _w_ctrl;
+        m->cmd_srca = (uint16_t)(_mode != SHARED ? _tex0[1] + (tex >> 4) : _tex0[0] + (tex >> 3));
+        m->cmd_size = (uint16_t)(size >> 3 << 8 | size);
+    } else { m->cmd_ctrl = _w_poly; m->cmd_pmod = _w_flat; }
+    m->cmd_xa = a->sx; m->cmd_ya = a->sy;
+    m->cmd_xb = b->sx; m->cmd_yb = b->sy;
+    m->cmd_xc = c->sx; m->cmd_yc = c->sy;
+    m->cmd_xd = d->sx; m->cmd_yd = d->sy;
+    return m;
+}
+
+/* The four corners' brightnesses. The pixels come out of the look-up table at 16, so gouraud's own 16 (no
+ * change) is subtracted for us: a corner's value is simply its level. Green and blue stay at 16. */
+static inline __always_inline void
+_corners(vdp1_cmdt_t *m, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+    #define N16 0xC200
+    const uint32_t i = (uint32_t)(m - _cmdts);
+    _gt[i][0] = (N16 | a) << 16 | N16 | b;
+    _gt[i][1] = (N16 | c) << 16 | N16 | d;
+    m->cmd_grda = (uint16_t)(_grd0 + i);
 }
 
 /* A quad near the camera, as n x n pieces. The pieces are small enough that one reaching behind the
@@ -431,7 +470,29 @@ _split(uint32_t q, const uint16_t *vi, const uint32_t sh, uint32_t base, uint32_
         rx += drx; ry += dry; rz += drz;
     }
     const int16_t *nw = &wt_normal[q * 3];
-    const vec_t nc = _turn(nw[0], _p.bits & UNDER ? -nw[1] : nw[1], nw[2]);
+    const bool under = (_p.bits & UNDER) != 0;
+    const bool smooth = _mode == GOURAUD;
+    static uint8_t lg[5][5];
+    if (smooth) {
+        const uint16_t * const k = &wt_corner[q * 4];
+        vec_t cn[4];
+        int32_t cb[4];
+        for (uint32_t i = 0; i < 4; i++) {
+            const int16_t *w = &wt_snrm[k[i] * 3];
+            cn[i] = _turn(w[0], under ? -w[1] : w[1], w[2]);
+            cb[i] = _sbnc[k[i]];
+        }
+        for (int32_t v = 0; v <= n; v++)
+            for (int32_t u = 0; u <= n; u++) {
+                const int32_t wa = (n - u) * (n - v), wb = u * (n - v), wc = u * v, wd = (n - u) * v;
+                #define MIX(f) ((cn[0].f * wa + cn[1].f * wb + cn[2].f * wc + cn[3].f * wd) >> (2 * sh))
+                const vert_t * const o = &g[v][u];
+                const uint32_t e = _arrow(MIX(x), MIX(y), MIX(z), _p.light.x - o->x, _p.light.y - o->y, _p.light.z - o->z);
+                const uint32_t b = (uint32_t)(cb[0] * wa + cb[1] * wb + cb[2] * wc + cb[3] * wd) >> (2 * sh);
+                lg[v][u] = _smooth_of(((e + b) * gain) >> 8);
+            }
+    }
+    const vec_t nc = _turn(nw[0], under ? -nw[1] : nw[1], nw[2]);
     const uint32_t bounce = (uint32_t)_indirect[q];
     const uint16_t *tb = &wt_tex_base[wt_mat[q] * 12 + sh * 5];
     const bool solid = wt_solid[q];
@@ -440,25 +501,32 @@ _split(uint32_t q, const uint16_t *vi, const uint32_t sh, uint32_t base, uint32_
         for (int32_t u = 0; u < n; u++, cell++) {
             const vert_t *a = &g[v][u], *b = a + 1, *c = b + 5, *d = a + 5;
             if ((a->code & b->code & c->code & d->code) || ((a->code | b->code | c->code | d->code) & 16)) continue;
-            const uint32_t e = _arrow(nc.x, nc.y, nc.z,
+            uint32_t lv;
+            const uint8_t * const l = &lg[v][u];
+            if (smooth) lv = l[0] | l[1] | l[5] | l[6] ? 0 : 0xFFFF;
+            else {
+                const uint32_t e = _arrow(nc.x, nc.y, nc.z,
                                       _p.light.x - ((a->x + b->x + c->x + d->x) >> 2),
                                       _p.light.y - ((a->y + b->y + c->y + d->y) >> 2),
                                       _p.light.z - ((a->z + b->z + c->z + d->z) >> 2));
-            const uint32_t lv = _level_of(((e + bounce) * gain) >> 8);
+                lv = _level_of(((e + bounce) * gain) >> 8);
+            }
             if (lv == 0xFFFF) {
                 if (solid) { _nblack++; _emit(a, b, c, d, 0, 0, BLACK | (_p.bits & UNDER)); } else _ndark++;
                 continue;
             }
             const int32_t z = a->z;
             const uint32_t colr = base + lv;
+            vdp1_cmdt_t *m;
             if (sh == 2) {
-                if (z < 4864) _emit(a, b, c, d, tb[0] + (cell << 8), 16, colr);
-                else _emit(a, b, c, d, tb[1] + (cell << 6), 8, colr);
+                if (z < 4864) m = _emit(a, b, c, d, tb[0] + (cell << 8), 16, colr);
+                else m = _emit(a, b, c, d, tb[1] + (cell << 6), 8, colr);
             } else {
-                if (z < 4864) _emit(a, b, c, d, tb[0] + (cell << 10), 32, colr);
-                else if (z < 9728) _emit(a, b, c, d, tb[1] + (cell << 8), 16, colr);
-                else _emit(a, b, c, d, tb[2] + (cell << 6), 8, colr);
+                if (z < 4864) m = _emit(a, b, c, d, tb[0] + (cell << 10), 32, colr);
+                else if (z < 9728) m = _emit(a, b, c, d, tb[1] + (cell << 8), 16, colr);
+                else m = _emit(a, b, c, d, tb[2] + (cell << 6), 8, colr);
             }
+            if (smooth) _corners(m, l[0], l[1], l[6], l[5]);
         }
 }
 
@@ -473,9 +541,11 @@ _build(uint32_t under)
     _p.v = _v[under];
     _p.light = _light_cam[under];
     _p.bits = under ? UNDER : 0;
-    _p.level = _palettes ? wt_level_b : (under && _water) ? wt_level_copies : wt_level_a;
-    const uint32_t mat_step = _palettes ? 512 : 256;
-    const uint32_t base0 = (_palettes ? CRAM_B : CRAM_A) + _p.bits;
+    _p.level = _mode == PAL55 ? wt_level_c : _mode != SHARED ? wt_level_b : (under && _water) ? wt_level_copies : wt_level_a;
+    const bool smooth = _mode == GOURAUD;
+    /* the colour word: a colour bank, or for gouraud a look-up table (2 for the room, 2 for the reflection) */
+    const uint32_t mat_step = smooth ? 4 : _mode == PAL55 ? WT_CRAM_C / 2 : _mode == PAL31 ? WT_CRAM_B / 2 : 256;
+    const uint32_t base0 = smooth ? _lut0 + (under ? 8 : 0) : (uint32_t)CRAM_ROCK + _p.bits;
     /* reflections are dim and wavy: a step coarser */
     const uint32_t det = under && _detail ? _detail - 1 : _detail;
     const int32_t z4 = _split_z[det][0], z2 = _split_z[det][1];
@@ -502,14 +572,20 @@ _build(uint32_t under)
         const uint32_t base = base0 + wt_mat[q] * mat_step;
         if (z < z4 || z < NEAR_Z) { _split4(q, vi, base, gain); continue; }
         if (z < z2) { _split2(q, vi, base, gain); continue; }
-        const uint32_t lv = _level_of((((uint32_t)_direct[q] + (uint32_t)_indirect[q]) * gain) >> 8);
+        uint32_t lv, l[4];
+        if (smooth) {
+            const uint16_t * const k = &wt_corner[q * 4];
+            for (uint32_t i = 0; i < 4; i++) l[i] = _smooth_of((((uint32_t)_sdir[k[i]] + _sbnc[k[i]]) * gain) >> 8);
+            lv = l[0] | l[1] | l[2] | l[3] ? 0 : 0xFFFF;
+        } else lv = _level_of((((uint32_t)_direct[q] + (uint32_t)_indirect[q]) * gain) >> 8);
         if (lv == 0xFFFF) {
             if (wt_solid[q]) { _nblack++; _emit(A, B, C, D, 0, 0, BLACK | _p.bits); } else _ndark++;
             continue;
         }
         static const uint8_t size[4] = { 64, 32, 16, 8 };
         const uint32_t k = z < 4864 ? 0 : z < 9728 ? 1 : z < 19456 ? 2 : 3;    /* 48, 24, 12 pixels a metre */
-        _emit(A, B, C, D, wt_tex_base[wt_mat[q] * 12 + k], size[k], base + lv);
+        vdp1_cmdt_t * const m = _emit(A, B, C, D, wt_tex_base[wt_mat[q] * 12 + k], size[k], base + lv);
+        if (smooth) _corners(m, l[0], l[1], l[2], l[3]);
     }
 }
 
@@ -565,7 +641,7 @@ _flames(void)
             const int16_vec2_t v[4] = { INT16_VEC2_INITIALIZER((int16_t)x, (int16_t)(y - hh)), INT16_VEC2_INITIALIZER((int16_t)(x + w), (int16_t)y),
                                         INT16_VEC2_INITIALIZER((int16_t)x, (int16_t)(y + hh)), INT16_VEC2_INITIALIZER((int16_t)(x - w), (int16_t)y) };
             vdp1_cmdt_t * const m = _cmd(1, bk);
-            m->cmd_ctrl = _w_poly; m->cmd_pmod = _w_pmod;
+            m->cmd_ctrl = _w_poly; m->cmd_pmod = _w_flat;
             m->cmd_colr = (uint16_t)(UNDER | (CRAM_FLAT + (i < 0 ? 2 : i < 3 ? 1 : 2)));
             vdp1_cmdt_vtx_set(m, v);
         }
@@ -603,7 +679,7 @@ _video_init(void)
 
     /* draw only once a list has fully arrived (see saturn/boot) */
     vdp1_sync_interval_set(-1);
-    vdp1_vram_partitions_set(MAX_CMDS + 8, (WT_TEX_A + WT_TEX_B + 31) & ~31, 16, 1);
+    vdp1_vram_partitions_set(MAX_CMDS + 8, (WT_TEX_A + WT_TEX_B + 31) & ~31, MAX_CMDS + 4, 4);
     vdp1_vram_partitions_get(&_vram);
     memcpy((void *)_vram.texture_base, wt_tex_a, WT_TEX_A);
     memcpy((void *)((uintptr_t)_vram.texture_base + WT_TEX_A), wt_tex_b, WT_TEX_B);
@@ -618,8 +694,12 @@ _video_init(void)
         for (uint32_t k = 0; k < 4; k++) _vram.gouraud_base[i].colors[k] = g[i][k];
 
     volatile uint16_t * const cram = (volatile uint16_t *)VDP2_CRAM(0);
-    for (uint32_t i = 0; i < 512; i++) cram[CRAM_A + i] = wt_cram_a[i];
-    for (uint32_t i = 0; i < WT_CRAM_B; i++) cram[CRAM_B + i] = wt_cram_b[i];
+    /* gouraud's look-up tables: a texel's 16 colours at the middle brightness, for each material, then again
+     * for the reflection. The low 5 bits are the brightness, the next 4 the colour. */
+    _lut0 = (uint16_t)(((uintptr_t)_vram.clut_base >> 3) & 0xFFFF);
+    _grd0 = (uint16_t)((((uintptr_t)&_vram.gouraud_base[4]) >> 3) & 0xFFFF);
+    volatile uint16_t * const lut = (volatile uint16_t *)_vram.clut_base;
+    for (uint32_t i = 0; i < 64; i++) lut[i] = (uint16_t)((i & 32 ? UNDER : 0) | (CRAM_ROCK + (i & 31) * 32 + 16));
     cram[BLACK] = 0x8000;
     cram[CRAM_FLAT + 1] = 0x8000 | 18 << 10 | 30 << 5 | 31;
     cram[CRAM_FLAT + 2] = 0x8000 | 3 << 10 | 16 << 5 | 31;
@@ -654,12 +734,25 @@ _video_init(void)
     vdp1_cmdt_link_type_set(&_cmdts[FIRST - 1], VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
 }
 
+/* the mode's palettes */
+static void
+_colours_set(void)
+{
+    static const struct { const uint16_t *c; uint32_t n; } set[MODES] = {
+        { wt_cram_a, 512 }, { wt_cram_b, WT_CRAM_B }, { wt_cram_c, WT_CRAM_C }, { wt_cram_g, WT_CRAM_G }
+    };
+    volatile uint16_t * const cram = (volatile uint16_t *)VDP2_CRAM(CRAM_ROCK * 2);
+    for (uint32_t i = 0; i < set[_mode].n; i++) cram[i] = set[_mode].c[i];
+}
+
 /* the words every rock quad shares: every index is a colour (no transparent 0, no end codes) */
 static void
 _words_set(void)
 {
     const vdp1_cmdt_draw_mode_t mode = {
-        .cc_mode = 0, .color_mode = _palettes ? VDP1_CMDT_CM_CB_16 : VDP1_CMDT_CM_CB_64, .trans_pixel_disable = 1, .end_code_disable = 1
+        .cc_mode = _mode == GOURAUD ? 4 : 0,
+        .color_mode = _mode == GOURAUD ? VDP1_CMDT_CM_CLUT_16 : _mode == SHARED ? VDP1_CMDT_CM_CB_64 : VDP1_CMDT_CM_CB_16,
+        .trans_pixel_disable = 1, .end_code_disable = 1
     };
     vdp1_cmdt_t t;
     memset(&t, 0, sizeof(t));
@@ -672,6 +765,9 @@ _words_set(void)
     vdp1_cmdt_polygon_set(&t);
     vdp1_cmdt_link_type_set(&t, VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
     _w_poly = t.cmd_ctrl;
+    static const vdp1_cmdt_draw_mode_t flat = { .trans_pixel_disable = 1, .end_code_disable = 1 };
+    vdp1_cmdt_draw_mode_set(&t, flat);
+    _w_flat = t.cmd_pmod;
 }
 
 /* ------------------------------------------------------------------ the arrow, and where you can walk */
@@ -717,6 +813,7 @@ main(void)
     dbgio_flush();
     _video_init();
     _words_set();
+    _colours_set();
 
     _lt = (lt1_system){
         .num_patches = WT_QUADS, .link_start = wt_link_start, .link_patch = wt_link_patch, .link_weight = wt_link_weight,
@@ -754,6 +851,7 @@ main(void)
     hud = false;
 #endif
 
+    static const char * const names[MODES] = { "SHARED", "PAL 31", "PAL 55", "GOURAUD" };
     while (true) {
         smpc_peripheral_process();
         smpc_peripheral_digital_port(1, &pad);
@@ -776,7 +874,7 @@ main(void)
             if (!hud) { dbgio_printf("\x1b[H\x1b[2J"); dbgio_flush(); vdp2_sync(); }
         }
         bool swap = false;
-        if (hit & PERIPHERAL_DIGITAL_B) { _palettes = !_palettes; _words_set(); swap = true; }
+        if (hit & PERIPHERAL_DIGITAL_B) { _mode = (_mode + 1) % MODES; _words_set(); swap = true; }
         if (hit & PERIPHERAL_DIGITAL_X) { _water = !_water; swap = true; }
         bool shoot = (hit & (PERIPHERAL_DIGITAL_A | PERIPHERAL_DIGITAL_C)) != 0;
 #ifdef AUTO_SHOOT
@@ -862,6 +960,7 @@ main(void)
         _light_cam[1] = _turn(_light.x - _cam.x, -_light.y - _cam.y, _light.z - _cam.z);
 
         _light_patches();
+        if (_mode == GOURAUD) _light_corners();
         const uint16_t f1 = cpu_frt_count_get();
         _transform();
         for (uint32_t i = 0; i < NBUCKETS; i++) _head[0][i] = _head[1][i] = NO_CMD;
@@ -904,7 +1003,7 @@ main(void)
             if (++sv == SURVEY_FRAMES * 4) {
                 sv = -1; table = true;
                 _cam.x = keep_x; _cam.z = keep_z; yaw = keep_yaw; pitch = keep_pitch; _detail = keep_detail;
-                dbgio_printf("\x1b[H\x1b[2JSURVEY %s  average   worst\n", _palettes ? "PAL" : "SHR");
+                dbgio_printf("\x1b[H\x1b[2JSURVEY %-7s average   worst\n", names[_mode]);
                 for (uint32_t d = 0; d < 4; d++) {
                     const survey_t *y = &survey[d];
                     #define N SURVEY_FRAMES
@@ -933,11 +1032,15 @@ main(void)
 
         vdp1_sync_cmdt_list_put(&_list, 0);
         vdp1_sync_put_wait();
+        if (_mode == GOURAUD) {
+            volatile uint32_t *o = (volatile uint32_t *)&_vram.gouraud_base[4 + FIRST];
+            for (uint32_t i = FIRST; i < quads + FIRST; i++) { *o++ = _gt[i][0]; *o++ = _gt[i][1]; }
+        }
         _drawn = false;
         t_start = cpu_frt_count_get();
         vdp1_sync_render();
         vdp1_sync();
-        if (swap) { _regs_set(); vdp2_sync(); }
+        if (swap) { _regs_set(); _colours_set(); vdp2_sync(); }
 
         frames++;
         const uint32_t el = _vblanks - t0;
@@ -951,7 +1054,7 @@ main(void)
                              "draw %lu.%lu lit %lu.%lu build %lu.%lu water %lu.%lu\n"
                              "B %s  X water %s  Z detail %lu\n",
                              (frames * 60 + el / 2) / el, quads, _nunder, v / 10, v % 10, l / 10, l % 10, bu / 10, bu % 10, wa / 10, wa % 10,
-                             _palettes ? "PALETTES" : "SHARED", _water ? "on" : "off", _detail);
+                             names[_mode], _water ? "on" : "off", _detail);
                 dbgio_flush();
                 vdp2_sync();
             }

@@ -7,6 +7,9 @@ room with y negated.
 Two sets of palettes and textures, one for each way of darkening a quad (docs/design.md, sections 1 and 6):
   A  64 colours, 4 halving palette copies x 8 colour-calculation ratios (spike 4's)
   B  16 colours, 31 palette copies and no colour calculation, which leaves that free for the water
+  C  the same with 55, as many as two materials leave room for
+  G  the same 31 and black, laid out so a pixel's low 5 bits are the brightness: VDP1 gouraud, which adds to
+     those bits, then slides between the palettes
 """
 import json, os, sys
 import numpy as np
@@ -19,7 +22,8 @@ RINGS = [(0, 1.0), (1.0, 1.03), (2.0, 1.0), (3.0, 0.88), (3.8, 0.62), (4.3, 0.3)
 PILLAR, STUMP = (1.2, 0.9), (-2.5, 1.6)
 LEDGE = 0.3
 PPM = 32                    # water texels a metre
-B_LEVELS = 31               # the 32nd would sit on the text's colours
+B_LEVELS, C_LEVELS = 31, 55
+DIMMEST = 30 / 7            # stops below full, for every scheme
 
 
 def wall_r(a): return 6.1 + 0.6 * np.sin(2 * a + 1) + 0.35 * np.sin(5 * a) + 0.2 * np.sin(9 * a + 2)
@@ -151,11 +155,37 @@ def sixteen(pal, tex):
     return c, (t[0::2] << 4 | t[1::2]).astype(np.uint8), err
 
 
-def level_words_b():
-    v = 2 ** (-np.arange(B_LEVELS) / 7)
+def level_words_b(n):
+    v = 2 ** (-np.arange(n) * DIMMEST / (n - 1))
     t = np.maximum(np.arange(1025) / 1024, 1e-5)
     best = np.abs(np.log(t)[:, None] - np.log(v)[None]).argmin(1)
     return v, np.where(t < v[-1] * 0.72, 0xFFFF, best << 4)
+
+
+def level_words_g():
+    """0 is black, 31 full"""
+    t = np.maximum(np.arange(1025) / 1024, 1e-5)
+    return np.clip(np.round(31 + 7 * np.log2(t)), 0, 31).astype(int)
+
+
+def shade_points(V, quads):
+    """Where gouraud needs light: each corner of each quad, sharing where the rock is smooth. A corner's normal
+    averages the quads round it that turn less than 50 degrees from its own; its bounce is theirs too."""
+    at = {}
+    for q, (c, *_r) in enumerate(quads):
+        for i in set(c): at.setdefault(i, []).append(q)
+    pos, nrm, near, corner, seen = [], [], [], [], {}
+    for q, (c, _c, n, _a, mat, solid) in enumerate(quads):
+        for i in c:
+            grp = [k for k in at[i] if quads[k][4] == mat and quads[k][5] == solid and quads[k][2] @ n > 0.64]
+            m = norm(sum(quads[k][2] * quads[k][3] for k in grp))
+            key = (i, *np.round(m * 50).astype(int))
+            if key not in seen:
+                seen[key] = len(pos)
+                pos.append(V[i]); nrm.append(m)
+                near += (grp * 4)[:4] if len(grp) < 3 else (grp + grp[:1])[:4]
+            corner.append(seen[key])
+    return np.array(pos), np.array(nrm), near, corner
 
 
 def level_words_copies():
@@ -206,14 +236,19 @@ def main():
     mats = json.load(open(src))["materials"][:2]
     texa, base, crama = textures(mats)
     half = len(texa) // 2
-    texb, cramb = b"", []
-    vb, words_b = level_words_b()
+    texb, cramb, cramc, cramg = b"", [], [], []
+    (vb, words_b), (vc, words_c) = level_words_b(B_LEVELS), level_words_b(C_LEVELS)
+    vg = np.concatenate([[0], vb[::-1]])
     for i, m in enumerate(mats):
         pal = np.array(m["pal"], float).reshape(-1, 3)
         c, t, err = sixteen(pal, texa[i * half:(i + 1) * half])
         print(f"{m['name']}: 16 colours, off by {err:.1f} of 255 from the 64")
         texb += t.tobytes()
-        for k in range(32): cramb += list(rgb15_hue(np.minimum(255, c * FLAME * (vb[k] if k < B_LEVELS else 0))))
+        shade = lambda k: list(rgb15_hue(np.minimum(255, c * FLAME * k)))
+        for k in vb: cramb += shade(k)
+        for k in vc: cramc += shade(k)
+        cramg += list(np.array([shade(k) for k in vg]).T.reshape(-1))       # colour, then brightness
+    spos, snrm, snear, corner = shade_points(V, quads)
     chars, wet, spans, logd, logh, ramp, crest = water()
     q10 = lambda p: np.round(np.asarray(p) * 1024).astype(int).reshape(-1)
     a = np.arange(64) * 2 * np.pi / 64
@@ -226,8 +261,9 @@ def main():
               ("uint8_t", "wt_mat", [q[4] for q in quads]), ("uint8_t", "wt_solid", [q[5] for q in quads]),
               ("uint16_t", "wt_link_start", start), ("uint16_t", "wt_link_patch", lp), ("int16_t", "wt_link_weight", lw),
               ("uint8_t", "wt_tex_a", texa), ("uint8_t", "wt_tex_b", np.frombuffer(texb, np.uint8)), ("uint16_t", "wt_tex_base", base),
-              ("uint16_t", "wt_cram_a", crama), ("uint16_t", "wt_cram_b", cramb[:-16]), ("uint8_t", "wt_keep", KEEP),
-              ("uint16_t", "wt_level_a", level_words()), ("uint16_t", "wt_level_copies", level_words_copies()), ("uint16_t", "wt_level_b", words_b),
+              ("uint16_t", "wt_cram_a", crama), ("uint16_t", "wt_cram_b", cramb), ("uint16_t", "wt_cram_c", cramc), ("uint16_t", "wt_cram_g", cramg), ("uint8_t", "wt_keep", KEEP),
+              ("uint16_t", "wt_level_a", level_words()), ("uint16_t", "wt_level_copies", level_words_copies()), ("uint16_t", "wt_level_b", words_b), ("uint16_t", "wt_level_c", words_c), ("uint8_t", "wt_level_g", level_words_g()),
+              ("int16_t", "wt_spos", q10(spos)), ("int16_t", "wt_snrm", np.round(snrm * 16384).astype(int).reshape(-1)), ("uint16_t", "wt_snear", snear), ("uint16_t", "wt_corner", corner),
               ("uint32_t", "wt_falloff", falloff()), ("uint16_t", "wt_fresnel", fres),
               ("int16_t", "wt_wall_r", np.round(wall_r(a) * 1024).astype(int)),
               ("int16_t", "wt_sin", np.round(np.sin(np.arange(5120) * 2 * np.pi / 4096) * 16384).astype(int)),
@@ -237,7 +273,7 @@ def main():
     with open(os.path.join(out, "water_data.h"), "w", newline="\n") as f:
         f.write("/* made by tools/water/make_data.py */\n#ifndef WATER_DATA_H\n#define WATER_DATA_H\n#include <stdint.h>\n")
         for k, v in dict(WT_VERTS=len(V), WT_QUADS=len(quads), WT_LINKS=len(lp), WT_TEX_A=len(texa), WT_TEX_B=len(texb),
-                         WT_CHARS=len(chars), WT_CRAM_B=len(cramb) - 16,
+                         WT_CHARS=len(chars), WT_CRAM_B=len(cramb), WT_CRAM_C=len(cramc), WT_CRAM_G=len(cramg), WT_SHADES=len(spos),
                          WT_PILLAR_X=int(PILLAR[0] * 1024), WT_PILLAR_Z=int(PILLAR[1] * 1024),
                          WT_STUMP_X=int(STUMP[0] * 1024), WT_STUMP_Z=int(STUMP[1] * 1024)).items():
             f.write(f"#define {k} {v}\n")

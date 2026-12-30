@@ -59,7 +59,7 @@ So far there are PC mock-ups and Saturn test discs, no game. Each section ends w
 - So every copy also has a near-black step, and the light fades out through about 3%, 1.5% and 0.8% instead of stopping.
 - Below that the quad isn't drawn, and the black back screen shows.
 
-**Spike 5 recommends replacing this with palettes alone (§6), at least wherever there's water.**
+**Spike 5 recommends replacing this with palettes alone (§6), smoothed by gouraud if the real chip allows it (above §2).**
 
 **What this scheme costs the water (§6).** It uses the VDP2 colour calculation that the recommendation above wanted kept free. The two can share it, within limits (register facts from the VDP2 manual, ch. 9 and 12; still to be proved on hardware):
 - **Pixel layout: sprite type 0,** with 3 ratio bits and 11 colour bits. Mixing in RGB sprites (the gouraud hands) takes the top bit as the format flag, which leaves 1 usable priority bit: real or reflection.
@@ -95,6 +95,27 @@ What it can do:
 - So does working out direct light per quad rather than per patch (§3).
 
 **Test:** a PC mock-up first, as Christmas Carol's `texture_samples.py` did. Show a cave corridor with per-quad flat levels at 16, 24 and 32 banks, with 0.5 m and 1 m quads. No Saturn build is needed to judge the look.
+
+---
+
+### Smooth darkening: gouraud through the palettes (Dec 2026, works in Mednafen, real Saturn to confirm)
+
+**The trick.** Gouraud adds to a pixel's three 5-bit fields, whatever they mean. So lay the palette out with the brightness in the low 5 bits and the texture's colour above them. Gouraud's "red" then slides each pixel from one darkened palette to the next, and green and blue are left neutral.
+- **It's still a true multiply to black.** Nothing is added to the colour itself, so there's none of gouraud's washed-out look.
+- **It suits our light.** The levels are even ratios, so a straight slide between two corners is an even fade.
+- **How:** textures use the VDP1's 16-colour look-up table, one per material (and one for its reflection), pointing at brightness 16. A corner's gouraud value is then its level, 0-31. Creases over 50 degrees keep their edge.
+- **Cost:** no extra drawing time and no extra colour memory (512 a material). About 6 ms more CPU in the worst frames at detail 2 (27.6 ms against 21.5), as light is worked out at corners instead of quads. Detail 1 is 22.1 ms, and may be enough now that the edges are gone.
+- **The risk:** Sega's manual says gouraud on palette pixels is "not guaranteed". It has to be seen on the real chip before anything is built on it. If it fails, flat palettes (31 levels) are the fallback.
+
+**Do more levels help? Hardly.** 55 flat levels against 31, same range, two materials:
+- The extra levels are real: averaged over a texture's 16 colours, nearly all 55 come out as separate, even steps, in spite of 5 bits a channel.
+- But they don't show: the picture changes by 0.7 of 255 on average, 8 at most. The edges between quads are differences in light, not rounding. Gouraud removes them; levels don't.
+- Gouraud can't have more than 32 anyway: the field is 5 bits.
+
+**To use later: change the palettes while the game runs.** The brightness curve is only data, so rewriting it recolours all the rock at once.
+- **A gas** that lifts or tints the black level, so the dark turns murky green instead of black.
+- **Another flame colour,** changing the white level and the tint of everything it lights.
+- **Exposure** (eyes adjusting) needs no rewriting: add an offset to every level.
 
 ---
 

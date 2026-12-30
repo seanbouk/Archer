@@ -32,12 +32,12 @@ There's no game yet, only spikes. Start with [docs/design.md](docs/design.md): t
 
 ## The flooded room on the Saturn
 
-`saturn/water` is spike 5: a cave with a pillar standing in water that reflects it, and two ways of darkening the rock to compare.
+`saturn/water` is spike 5: a cave with a pillar standing in water that reflects it, and four ways of darkening the rock to compare.
 
     python tools/water/make_data.py private/sim/textures.json saturn/water/gen
     wsl -d Ubuntu-24.04 -- bash saturn/build.sh water
 
-- **Pad:** up and down walk, left and right turn, L and R look up and down, A or C shoot, B swaps the darkening method, X takes the water away, Z changes the detail, Y runs the survey, START hides the text.
+- **Pad:** up and down walk, left and right turn, L and R look up and down, A or C shoot, B goes round the darkening methods (shared, 31 palettes, 55 palettes, gouraud through the palettes), X takes the water away, Z changes the detail, Y runs the survey, START hides the text.
 
 `saturn/benches.sh <program> <sheet> "tag -DFLAG" ...` runs several benches at once and joins the shots into one picture.
 
