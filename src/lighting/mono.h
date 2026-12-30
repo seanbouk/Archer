@@ -22,4 +22,8 @@ typedef struct lt1_system {
 /* one more bounce everywhere */
 void lt1_sweep(lt1_system *s);
 
+/* the same in slices, for a CPU with other work to do: send every patch, then gather every patch */
+void lt1_send(lt1_system *s, uint32_t from, uint32_t to);
+void lt1_gather(lt1_system *s, uint32_t from, uint32_t to);
+
 #endif

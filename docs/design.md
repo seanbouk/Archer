@@ -418,9 +418,22 @@ This leans towards horror: the moment of darkness after each shot is where the f
      | 2: split in 4 within 5 m, in 16 within 2 m | 336 | 9.9 ms | 16.9 ms |
      | 3: twice those distances | 792 | 12.8 ms | 27.6 ms |
 
-   - **Now on gouraud through the palettes (§1), with the new dark curve.** Worst frames, draw and CPU: detail 0 9.9 / 18.8 ms, 1 9.5 / 21.1, 2 10.4 / 27.0, 3 13.3 / 41.2. The light at 926 corners is 8 ms of it, and it lights corners nobody can see, so that's the first thing to trim. The table above is the old darkening.
+   - **Now on gouraud through the palettes (§1), with the new dark curve, and both CPUs drawing.** Worst frames, Mednafen. "One CPU" is the same gouraud before the work was shared:
+
+     | Detail | VDP1 draw | CPU, one | CPU, both |
+     |---|---|---|---|
+     | 0 | 9.9 ms | 18.8 ms | 9.5 ms |
+     | 1 | 9.5 ms | 21.1 ms | 10.2 ms |
+     | 2 | 10.4 ms | 27.0 ms | 12.8 ms |
+     | 3 | 13.2 ms | 41.2 ms | 19.6 ms |
+
+   - **How the CPUs share it** (`_do_job` in both discs). Each takes half the vertices, then every other quad, and waits for the other: 0.2 ms at the view measured. They take turns at blocks of 16 draw commands, so nothing needs a lock, and which CPU gets which quad is fixed, so overlapping quads can't shimmer.
+     - A corner is lit when the first quad that needs it is drawn. Lighting all 926 in the tunnel took 8 ms, mostly on corners out of sight.
+     - The slave spends the rest of its frame on the bounce, in slices under 0.3 ms: 17 sweeps/s at 60 fps, against 59 when it did nothing else.
+     - At each handover, empty the cache *and* tell the compiler (`FRESH`). Without the second, the slave read the light's position once at start-up and never again.
+     - `ONE_CPU` builds give the same picture to the pixel. Mednafen does emulate stale caches (checked with a probe), so that's a real test.
    - X paints true black blue, to check where the dark really starts. Rock too dark to see is now drawn plain black when it's nearer than the flame, so a flying arrow's light can't show through a dark bend.
-   - 30 fps is 33 ms, and the two run side by side, so all four fit (with the old darkening; detail 3 no longer does). **The CPU is the limit, not the VDP1:** about 20 us for each extra quad, against about 5 us to draw it. The slave could build half the list, as in Christmas Carol.
+   - 30 fps is 33 ms, and drawing runs beside the CPUs, so all four fit, with room for shadows and creatures.
    - Darkness culling works: with the light held, about half the quads facing the view are too dark to draw.
    - The bounce needs one channel, not three, as each quad has one brightness (`src/lighting/mono.c`): 58 sweeps/s for 17,664 links, about 1M links/s.
    - Not in it: shadows for the flying arrow (spike 6).
@@ -436,7 +449,7 @@ This leans towards horror: the moment of darkness after each shot is where the f
      | 2 | 285 | 12.5 ms | 20.8 ms |
      | 3 | 642 | 14.4 ms | 32.7 ms |
 
-   - So detail 2 fits 30 fps (33 ms) with a third to spare, and detail 3 is right at the edge. The slave still only does the bounce.
+   - That was palettes mode on one CPU. **With gouraud and both CPUs** (as in spike 4 above), the worst frames are 13.0, 13.9, 16.5 and 26.0 ms of CPU at details 0-3, against 20.4, 22.3, 27.6 and 44.9 on one. The water's own light (up to 3.6 ms) is still the master's.
 6. **One hand-made cave:** walking, shooting, live direct light, bounce, and grid shadows for the flying arrow, timed on the slave. **Decision point: is shooting your only light fun?**
 7. **Chunks:** three joined by portals, against a bake of all three together.
 8. **Then the game:** creatures, sound, arrows as a resource, random levels. Plan it after 6.
