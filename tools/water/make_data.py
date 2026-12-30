@@ -8,8 +8,8 @@ Two sets of palettes and textures, one for each way of darkening a quad (docs/de
   A  64 colours, 4 halving palette copies x 8 colour-calculation ratios (spike 4's)
   B  16 colours, 31 palette copies and no colour calculation, which leaves that free for the water
   C  the same with 55, as many as two materials leave room for
-  G  the same 31 and black, laid out so a pixel's low 5 bits are the brightness: VDP1 gouraud, which adds to
-     those bits, then slides between the palettes
+  G  31 and black, laid out so a pixel's low 5 bits are the brightness: VDP1 gouraud, which adds to those bits,
+     then slides between the palettes. Its steps close up towards black
 """
 import json, os, sys
 import numpy as np
@@ -23,7 +23,8 @@ PILLAR, STUMP = (1.2, 0.9), (-2.5, 1.6)
 LEDGE = 0.3
 PPM = 32                    # water texels a metre
 B_LEVELS, C_LEVELS = 31, 55
-DIMMEST = 30 / 7            # stops below full, for every scheme
+DIMMEST = 30 / 7            # stops below full, for A to C
+G_FLOOR = 0.022             # gouraud's dimmest: only the brightest few of a rock's 16 colours still show, so it dissolves
 
 
 def wall_r(a): return 6.1 + 0.6 * np.sin(2 * a + 1) + 0.35 * np.sin(5 * a) + 0.2 * np.sin(9 * a + 2)
@@ -163,9 +164,12 @@ def level_words_b(n):
 
 
 def level_words_g():
-    """0 is black, 31 full"""
-    t = np.maximum(np.arange(1025) / 1024, 1e-5)
-    return np.clip(np.round(31 + 7 * np.log2(t)), 0, 31).astype(int)
+    """Brightness of levels 0 (black) to 31 (full), and the level for each light. Even steps of the fourth root:
+    equal ratios (A to C) leave a cliff at the dark end, where most of a texture would go black at once."""
+    lo = G_FLOOR ** 0.25
+    v = np.concatenate([[0], (lo + (1 - lo) * np.arange(31) / 30) ** 4])
+    x = 1 + 30 * ((np.arange(1025) / 1024) ** 0.25 - lo) / (1 - lo)
+    return v, np.clip(np.round(x), 0, 31).astype(int)
 
 
 def shade_points(V, quads):
@@ -238,7 +242,7 @@ def main():
     half = len(texa) // 2
     texb, cramb, cramc, cramg = b"", [], [], []
     (vb, words_b), (vc, words_c) = level_words_b(B_LEVELS), level_words_b(C_LEVELS)
-    vg = np.concatenate([[0], vb[::-1]])
+    vg, words_g = level_words_g()
     for i, m in enumerate(mats):
         pal = np.array(m["pal"], float).reshape(-1, 3)
         c, t, err = sixteen(pal, texa[i * half:(i + 1) * half])
@@ -247,7 +251,10 @@ def main():
         shade = lambda k: list(rgb15_hue(np.minimum(255, c * FLAME * k)))
         for k in vb: cramb += shade(k)
         for k in vc: cramc += shade(k)
-        cramg += list(np.array([shade(k) for k in vg]).T.reshape(-1))       # colour, then brightness
+        g = np.array([shade(k) for k in vg])
+        cramg += list(g.T.reshape(-1))                                      # colour, then brightness
+        use = np.bincount(np.stack([t >> 4, t & 15]).reshape(-1), minlength=16) / (2 * t.size)
+        print("  lit texels, gouraud levels 0-9: " + " ".join(f"{use[r != 0x8000].sum():.0%}" for r in g[:10]))
     spos, snrm, snear, corner = shade_points(V, quads)
     chars, wet, spans, logd, logh, ramp, crest = water()
     q10 = lambda p: np.round(np.asarray(p) * 1024).astype(int).reshape(-1)
@@ -262,7 +269,7 @@ def main():
               ("uint16_t", "wt_link_start", start), ("uint16_t", "wt_link_patch", lp), ("int16_t", "wt_link_weight", lw),
               ("uint8_t", "wt_tex_a", texa), ("uint8_t", "wt_tex_b", np.frombuffer(texb, np.uint8)), ("uint16_t", "wt_tex_base", base),
               ("uint16_t", "wt_cram_a", crama), ("uint16_t", "wt_cram_b", cramb), ("uint16_t", "wt_cram_c", cramc), ("uint16_t", "wt_cram_g", cramg), ("uint8_t", "wt_keep", KEEP),
-              ("uint16_t", "wt_level_a", level_words()), ("uint16_t", "wt_level_copies", level_words_copies()), ("uint16_t", "wt_level_b", words_b), ("uint16_t", "wt_level_c", words_c), ("uint8_t", "wt_level_g", level_words_g()),
+              ("uint16_t", "wt_level_a", level_words()), ("uint16_t", "wt_level_copies", level_words_copies()), ("uint16_t", "wt_level_b", words_b), ("uint16_t", "wt_level_c", words_c), ("uint8_t", "wt_level_g", words_g),
               ("int16_t", "wt_spos", q10(spos)), ("int16_t", "wt_snrm", np.round(snrm * 16384).astype(int).reshape(-1)), ("uint16_t", "wt_snear", snear), ("uint16_t", "wt_corner", corner),
               ("uint32_t", "wt_falloff", falloff()), ("uint16_t", "wt_fresnel", fres),
               ("int16_t", "wt_wall_r", np.round(wall_r(a) * 1024).astype(int)),

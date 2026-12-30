@@ -59,7 +59,7 @@ So far there are PC mock-ups and Saturn test discs, no game. Each section ends w
 - So every copy also has a near-black step, and the light fades out through about 3%, 1.5% and 0.8% instead of stopping.
 - Below that the quad isn't drawn, and the black back screen shows.
 
-**Spike 5 recommends replacing this with palettes alone (§6), smoothed by gouraud if the real chip allows it (above §2).**
+**Spike 5 recommends replacing this with palettes alone (§6), smoothed by gouraud, which the real chip allows (above §2).**
 
 **What this scheme costs the water (§6).** It uses the VDP2 colour calculation that the recommendation above wanted kept free. The two can share it, within limits (register facts from the VDP2 manual, ch. 9 and 12; still to be proved on hardware):
 - **Pixel layout: sprite type 0,** with 3 ratio bits and 11 colour bits. Mixing in RGB sprites (the gouraud hands) takes the top bit as the format flag, which leaves 1 usable priority bit: real or reflection.
@@ -98,14 +98,15 @@ What it can do:
 
 ---
 
-### Smooth darkening: gouraud through the palettes (Dec 2026, works in Mednafen, real Saturn to confirm)
+### Smooth darkening: gouraud through the palettes (Dec 2026, works on the real Saturn)
 
 **The trick.** Gouraud adds to a pixel's three 5-bit fields, whatever they mean. So lay the palette out with the brightness in the low 5 bits and the texture's colour above them. Gouraud's "red" then slides each pixel from one darkened palette to the next, and green and blue are left neutral.
 - **It's still a true multiply to black.** Nothing is added to the colour itself, so there's none of gouraud's washed-out look.
-- **It suits our light.** The levels are even ratios, so a straight slide between two corners is an even fade.
+- **It suits our light.** The levels are close to even steps on the screen, so a straight slide between two corners is an even fade.
 - **How:** textures use the VDP1's 16-colour look-up table, one per material (and one for its reflection), pointing at brightness 16. A corner's gouraud value is then its level, 0-31. Creases over 50 degrees keep their edge.
 - **Cost:** no extra drawing time and no extra colour memory (512 a material). About 6 ms more CPU in the worst frames at detail 2 (27.6 ms against 21.5), as light is worked out at corners instead of quads. Detail 1 is 22.1 ms, and may be enough now that the edges are gone.
-- **The risk:** Sega's manual says gouraud on palette pixels is "not guaranteed". It has to be seen on the real chip before anything is built on it. If it fails, flat palettes (31 levels) are the fallback.
+- **It works on the real chip.** Sega's manual says gouraud on palette pixels is "not guaranteed", but on Sean's Saturn (30 Dec 2026) it looks as it does in Mednafen.
+- **The dark end needs its own curve.** Even ratios down to 5.1% left a cliff: from black to the first level, 14 of the 16 colours lit up at once, so blocks of wall popped in and out as the flame flickered. The levels are now even steps of the fourth root, down to 2.2%. Rock dissolves speck by speck (about 5%, 28%, 66%, 90%, then all of its texels lit), and the bright steps are still finer than before (8% against 9%). It costs no time or memory. `BRIGHT=n` holds the flame at any level to check it.
 
 **Do more levels help? Hardly.** 55 flat levels against 31, same range, two materials:
 - The extra levels are real: averaged over a texture's 16 colours, nearly all 55 come out as separate, even steps, in spite of 5 bits a channel.
@@ -310,6 +311,7 @@ The original plan is kept below for reference.
 - **Dark quads now matter.** A pillar too dark to see still hides the lit wall behind it, so those are drawn plain black (flagged in the data). Walls with nothing behind them are still skipped.
 - **The flame's reflection is flat palette colours,** as RGB sprites can't go under the water.
 - **The VDP1 doesn't clear the bottom of the screen in time.** With libyaul's variable sync, the clear runs in vertical blank only and stops at line 198 of 224, so old quads flicker wherever nothing new covers them. The first command in the list now paints lines 160-223 clear (`WIPE_TEST` shows it, with and without `NO_WIPE`). Christmas Carol uses the same sync mode.
+- **Which memory banks hold the maps matters, on the real Saturn only.** With VDP2 memory split in four, one map may be in A0 or B0 and the other in A1 or B1 ([VDP2 manual 3.2](https://www.infochunk.com/saturn/segahtml_en/hard/vdp2/hon/p03_20.htm)). The water's was in A1 and the text's in B1, and the TV showed each line of text as its first letter over and over. The water's map now sits in B0 and its characters in A1. Mednafen draws both the same.
 - **The plane has to change on the same frame as the VDP1's picture.** It's worked out with the draw list and sent a picture later (`SYNC_TEST` checks it).
 
 **Test:** on the Saturn, and on real hardware early, since priority and colour calculation are where emulators differ. One flooded room with a pillar standing in the water.
@@ -421,7 +423,7 @@ This leans towards horror: the moment of darkness after each shot is where the f
    - The bounce needs one channel, not three, as each quad has one brightness (`src/lighting/mono.c`): 58 sweeps/s for 17,664 links, about 1M links/s.
    - Not in it: shadows for the flying arrow (spike 6).
 5. **Water:** one flooded room with a pillar and a mirrored copy, on real hardware. Are the limits in §1 acceptable?
-   - **Status: built (`saturn/water`), and works in Mednafen; the real Saturn has to confirm it.** Priority and colour calculation are where emulators differ, so this one matters more than the last.
+   - **Status: built (`saturn/water`), and all four darkening modes work on the real Saturn.** Still to check there: the text after the memory bank fix, and the timings it shows.
    - **The limits don't have to be accepted: darken with palettes alone.** Sharing the colour calculation costs nearly all the reflections (4 mirrored quads left against 35, in the view from the ledge). Dropping the normal maps freed the colour memory to do without it: see §6.
    - Worst frames, looking round from six places with the arrow held, palettes mode. CPU includes lighting the water:
 

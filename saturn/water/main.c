@@ -19,7 +19,7 @@
  * Up/down walk, left/right turn, L/R shoulder look up/down, A or C shoot, X water plane on/off,
  * Z detail, START hides the text, Y surveys (looks round from six places at all four details).
  * Test builds: VIEW=0..5 (stand still in a survey place), HOLD_YAW, HOLD_PITCH (4096ths), DETAIL=0..3,
- * MODE=0..3, WATER=0/1, AUTO_SHOOT, AUTO_TURN, NO_HUD, SURVEY,
+ * MODE=0..3, WATER=0/1, BRIGHT=n, AUTO_SHOOT, AUTO_TURN, NO_HUD, SURVEY,
  * SYNC_TEST, WIPE_TEST, NO_WIPE.
  */
 #include <yaul.h>
@@ -53,11 +53,13 @@
 #define NO_CMD 0xFFFF
 #define UNDER 0x4000            /* colour word: sprite priority 1, below the water */
 
-/* VDP2 memory: A0 the plane's line table and parameters, A1 its map, B0 its characters, B1 the text */
+/* VDP2 memory: A0 the plane's line table and parameters, A1 its characters, B0 its map, B1 the text. The maps have
+ * to be so: one may be in A0 or B0 and the other in A1 or B1 (VDP2 manual 3.2). With both in A1 and B1 the real
+ * Saturn repeats each line's first letter; Mednafen doesn't mind. */
 #define VA_COEFF VDP2_VRAM_ADDR(0, 0x00000)
 #define VA_PARAM VDP2_VRAM_ADDR(0, 0x10000)
-#define VA_MAP VDP2_VRAM_ADDR(1, 0x00000)
-#define VA_CHARS VDP2_VRAM_ADDR(2, 0x00000)
+#define VA_CHARS VDP2_VRAM_ADDR(1, 0x00000)
+#define VA_MAP VDP2_VRAM_ADDR(2, 0x00000)
 #define WATER_KEEP 10           /* of 32: the water's own colour; the reflection gets the rest */
 
 #ifndef DETAIL
@@ -276,14 +278,14 @@ _plane_init(void)
     for (uint32_t i = 0; i < 8192; i++) map[i] = 0;     /* the room's page and a blank one: character 0 is clear */
 
     vdp2_ioregs_t * const r = vdp2_regs_get();
-    r->ramctl = (uint16_t)((r->ramctl & 0x7000) | 0x0300 | (1 << 0) | (2 << 2) | (3 << 4));
+    r->ramctl = (uint16_t)((r->ramctl & 0x7000) | 0x0300 | (1 << 0) | (3 << 2) | (2 << 4));
     r->chctlb &= 0x00FF;                                /* cells, 1 x 1, 16 colours */
-    r->pncr = 0xC000 | (2 << 2);                        /* 1 word, 12-bit character numbers from 0x2000 */
+    r->pncr = 0xC000 | (1 << 2);                        /* 1 word, 12-bit character numbers from 0x1000 */
     r->plsz = (uint16_t)((r->plsz & 0x00FF) | (2 << 10));        /* a page a plane; nothing past the 4 x 4 */
     r->mpofr = 0;
     uint16_t * const mp = &r->mpabra;
-    for (uint32_t i = 0; i < 8; i++) mp[i] = 0x1111;
-    mp[2] = 0x1011;                                     /* plane F: the second along, the second down */
+    for (uint32_t i = 0; i < 8; i++) mp[i] = 0x2121;
+    mp[2] = 0x2021;                                     /* plane F: the second along, the second down */
     r->rpmd = 0;
     r->rprctl = 0;
     r->ktctl = 0x0001;                                  /* 2-word coefficients scaling x and y */
@@ -953,7 +955,9 @@ main(void)
             if (fade >= 256) { fade = 256; state = HELD; }
         }
         _bright = (uint32_t)fade;
-#ifndef VIEW
+#ifdef BRIGHT            /* hold the flame, of 256: how the dark parts go */
+        _bright = BRIGHT;
+#elif !defined VIEW
         _bright = (_bright * (uint32_t)(256 + ((_sin((int32_t)(now * 142)) * 18 + _sin((int32_t)(now * 323)) * 13) >> 14))) >> 8;
 #endif
         _light_cam[0] = _turn(_light.x - _cam.x, _light.y - _cam.y, _light.z - _cam.z);
