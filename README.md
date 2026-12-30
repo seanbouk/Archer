@@ -30,6 +30,17 @@ There's no game yet, only spikes. Start with [docs/design.md](docs/design.md): t
 - **Y runs the survey:** about 25 seconds stepping through the whole tunnel, then a table of average and worst times.
 - Test build flags are listed at the top of `main.c`.
 
+## The flooded room on the Saturn
+
+`saturn/water` is spike 5: a cave with a pillar standing in water that reflects it, and two ways of darkening the rock to compare.
+
+    python tools/water/make_data.py private/sim/textures.json saturn/water/gen
+    wsl -d Ubuntu-24.04 -- bash saturn/build.sh water
+
+- **Pad:** up and down walk, left and right turn, L and R look up and down, A or C shoot, B swaps the darkening method, X takes the water away, Z changes the detail, Y runs the survey, START hides the text.
+
+`saturn/benches.sh <program> <sheet> "tag -DFLAG" ...` runs several benches at once and joins the shots into one picture.
+
 ## The darkening simulator
 
 `tools/sim` is a PC mock-up of the lighting at 320×224: a cave tunnel lit by the arrow, comparing ways of darkening quads towards black. It settled the scheme in `docs/design.md` §1.

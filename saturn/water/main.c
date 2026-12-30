@@ -1,0 +1,955 @@
+/*
+ * Spike 5: one flooded room, with a ledge, a pillar and a rock. The water is the VDP2's rotation plane;
+ * the reflection is the room drawn again with y negated, at a sprite priority under the water, so the
+ * water blends over it and the real room covers both.
+ *
+ *   master - arrow light, transform (twice: the room and its reflection), sort, draw list, and the light
+ *            on the water: each 25 cm cell of the plane picks one of 16 brightnesses.
+ *   slave  - sweeps the bounce, for ever.
+ *
+ * Two ways to darken a quad (B swaps them):
+ *   SHARED   - spike 4's: 4 palette copies x 8 colour-calculation ratios. The water needs the colour
+ *              calculation too, so reflections get the 4 copies only, and dim rock lets water through.
+ *   PALETTES - 16-colour textures and 31 palette copies. Colour calculation is the water's alone.
+ *
+ * Up/down walk, left/right turn, L/R shoulder look up/down, A or C shoot, X water plane on/off,
+ * Z detail, START hides the text, Y surveys (looks round from six places at all four details).
+ * Test builds: VIEW=0..5 (stand still in a survey place), HOLD_YAW, HOLD_PITCH (4096ths), DETAIL=0..3,
+ * PALETTES=0/1, WATER=0/1, AUTO_SHOOT, AUTO_TURN, NO_HUD, SURVEY,
+ * SYNC_TEST.
+ */
+#include <yaul.h>
+#include <string.h>
+
+#include "mono.h"
+#include "water_data.h"
+
+#define CX 160
+#define CY 112
+#define FOCAL_X 228             /* 70 degrees across */
+#define ASPECT_Q28 287609000    /* pixels are taller than wide on a 4:3 screen: y x 1.0714 */
+#define EDGE_X 720              /* the view's sides, x/z in Q10, and top and bottom (y before the aspect) */
+#define EDGE_Y 471
+#define NEAR_Z 123              /* 0.12 m, Q10 */
+
+/* colour RAM: water 0-255 (16 brightnesses x 16), scheme A 256-767, flat colours 768-, scheme B 1024-2015,
+ * and the text's 16 at 2032 */
+#define CRAM_A 256
+#define CRAM_FLAT 768
+#define CRAM_B 1024
+#define BLACK CRAM_FLAT
+
+#define NBUCKETS 384            /* 12.5 cm of depth each; one set for the reflection, one for the room */
+#define MAX_CMDS 2000
+#define FIRST 2                 /* after the clip and the origin */
+#define NO_CMD 0xFFFF
+#define UNDER 0x4000            /* colour word: sprite priority 1, below the water */
+
+/* VDP2 memory: A0 the plane's line table and parameters, A1 its map, B0 its characters, B1 the text */
+#define VA_COEFF VDP2_VRAM_ADDR(0, 0x00000)
+#define VA_PARAM VDP2_VRAM_ADDR(0, 0x10000)
+#define VA_MAP VDP2_VRAM_ADDR(1, 0x00000)
+#define VA_CHARS VDP2_VRAM_ADDR(2, 0x00000)
+#define WATER_KEEP 10           /* of 32: the water's own colour; the reflection gets the rest */
+
+#ifndef DETAIL
+#define DETAIL 2
+#endif
+#ifndef PALETTES
+#define PALETTES 1
+#endif
+#ifndef WATER
+#define WATER 1
+#endif
+
+/* split in 4 x 4 nearer than the first distance, in 2 x 2 nearer than the second (Q10) */
+static const int32_t _split_z[4][2] = { { 0, 0 }, { 1024, 2560 }, { 2048, 5120 }, { 4096, 10240 } };
+
+typedef struct { int32_t x, y, z; uint32_t code; int16_t sx, sy; } vert_t;
+typedef struct { int32_t x, y, z; } vec_t;
+typedef struct { uint32_t quads, quads_max, draw, draw_max, cpu, cpu_max; } survey_t;
+
+/* the ledge twice, wading by the pillar, by the rock, and two corners */
+static const int16_t _views[6][3] = {   /* x, z (cm), heading */
+    { 0, -340, 0 }, { -250, -330, 300 }, { -40, 80, 1024 }, { -90, 250, 3000 }, { 330, 280, 2600 }, { -330, -60, 700 }
+};
+#define SURVEY_FRAMES (6 * 12)
+
+/* Shared between the CPUs: cache-through. */
+static int16_t _direct[WT_QUADS] __uncached;
+static int16_t _indirect[WT_QUADS] __uncached;
+static volatile uint32_t _sweeps __uncached;
+static volatile uint32_t _slave_up __uncached;
+
+static int16_t _out[WT_QUADS];  /* slave only */
+static lt1_system _lt;
+
+static vdp1_cmdt_t _cmdts[MAX_CMDS] __aligned(32);
+static vdp1_cmdt_list_t _list = { .cmdts = _cmdts, .count = 0 };
+static vdp1_vram_partitions_t _vram;
+static uint16_t _head[2][NBUCKETS], _tail[2][NBUCKETS];
+static uint32_t _ncmd, _ndark, _nunder, _nblack;
+static uint16_t _w_ctrl, _w_pmod, _w_poly, _tex0[2];
+static vert_t _v[2][WT_VERTS];  /* the room, the reflection */
+
+static vec_t _cam, _light, _vel, _light_cam[2];
+static int32_t _s14, _c14, _sp14, _cp14;        /* the camera's heading and tilt (down is positive), Q28 */
+static uint32_t _bright;        /* the flame, Q8 */
+static uint32_t _detail = DETAIL;
+static bool _palettes = PALETTES, _water = WATER;
+static uint32_t _time;
+
+static uint32_t _coeff[224], _param[24];        /* the plane, for the picture being drawn */
+
+static volatile uint32_t _vblanks;
+static volatile uint16_t _t_drawn;
+static volatile bool _drawn;
+
+static inline int32_t _mulhi(int32_t a, int32_t b) { return (int32_t)(((int64_t)a * b) >> 32); }
+static inline int32_t _sin(int32_t a) { return wt_sin[a & 4095]; }
+static inline int32_t _cos(int32_t a) { return wt_sin[(a & 4095) + 1024]; }
+
+static void
+_vblank_out(void *work __unused)
+{
+    _vblanks++;
+    smpc_peripheral_intback_issue();
+}
+
+static void
+_sprite_end(void)
+{
+    if (!_drawn) { _t_drawn = cpu_frt_count_get(); _drawn = true; }
+}
+
+static void
+_slave_entry(void)
+{
+    _slave_up = 1;
+    while (true) {
+        lt1_sweep(&_lt);
+        _sweeps++;
+    }
+}
+
+/* ------------------------------------------------------------------ light */
+
+/* The arrow's light on a surface with normal n (Q14), d (Q10) away: I cos / max(d2, 0.35), Q12. */
+static inline uint32_t
+_arrow(int32_t nx, int32_t ny, int32_t nz, int32_t dx, int32_t dy, int32_t dz)
+{
+    dx >>= 2; dy >>= 2; dz >>= 2;                       /* Q8 */
+    const int32_t nd = nx * dx + ny * dy + nz * dz;
+    if (nd <= 0) return 0;
+    const uint32_t d2 = (uint32_t)(dx * dx + dy * dy + dz * dz) >> 8;
+    uint32_t g;
+    if (d2 < 1024) g = wt_falloff[d2 >> 2];
+    else if (d2 < 16384) g = wt_falloff[256 + (d2 >> 6)];
+    else if (d2 < 262144) g = wt_falloff[512 + (d2 >> 10)];
+    else return 0;
+    const uint64_t e = (uint64_t)((uint32_t)nd >> 14) * g;
+    const uint32_t v = (uint32_t)(e >> 16);
+    return ((v > 32767 ? 32767 : v) * _bright) >> 8;
+}
+
+static void
+_light_patches(void)
+{
+    const int16_t *c = wt_cen, *n = wt_normal;
+    for (uint32_t q = 0; q < WT_QUADS; q++, c += 3, n += 3) {
+        const uint32_t e = _arrow(n[0], n[1], n[2], _light.x - c[0], _light.y - c[1], _light.z - c[2]);
+        _direct[q] = (int16_t)(e > 32767 ? 32767 : e);
+    }
+}
+
+/* ------------------------------------------------------------------ the water */
+
+/* Where each line of the screen meets the water. The plane's map is 32 texels a metre with the room in
+ * the second page along and down; a line's coefficient scales a view ray (in pixels) out to the surface. */
+static void
+_plane_build(void)
+{
+    const int32_t s = _s14 >> 14, c = _c14 >> 14, sp = _sp14 >> 14, cp = _cp14 >> 14;
+    /* k = height x 32 x (244.3 / 228) / (line x cos + 244.3 sin), Q16 */
+    const int32_t num = (_cam.y * 2194) << 8;           /* Q16 of texels, and 8 more */
+    int32_t den = -112 * (cp >> 6) + ((sp * 3909) >> 10);        /* Q8 */
+    for (uint32_t l = 0; l < 224; l++, den += cp >> 6) {
+        if (den <= 16) { _coeff[l] = 0x80000000; continue; }
+        const int32_t k = num / den;
+        _coeff[l] = k > 0x7FFFFF ? 0x80000000 : (uint32_t)k;
+    }
+    const int32_t tilt = (sp * 15291) >> 14;            /* x 228 / 244.3 */
+    uint32_t * const p = _param;
+    #define Q16(v) ((uint32_t)(v) << 2)                 /* from Q14 */
+    #define MATRIX(v) (Q16(v) & 0x000FFFC0)
+    memset(p, 0, sizeof(_param));
+    p[0] = ((uint32_t)-160 << 16) & 0x1FFFFFC0;         /* screen x and y of the first dot, and the focal length */
+    p[1] = ((uint32_t)-112 << 16) & 0x1FFFFFC0;
+    p[2] = 228 << 16;
+    p[4] = 1 << 16;                                     /* a line down */
+    p[5] = 1 << 16;                                     /* a dot across */
+    p[7] = MATRIX(c); p[8] = MATRIX(-((s * tilt) >> 14)); p[9] = MATRIX((s * cp) >> 14);
+    p[10] = MATRIX(-s); p[11] = MATRIX(-((c * tilt) >> 14)); p[12] = MATRIX((c * cp) >> 14);
+    p[17] = (uint32_t)((768 << 16) + _cam.x * 2048) & 0x3FFFFFC0;
+    p[18] = (uint32_t)((768 << 16) + _cam.z * 2048) & 0x3FFFFFC0;
+    p[19] = p[20] = 1 << 16;
+    p[22] = 1 << 16;                                    /* a coefficient a line */
+}
+
+static void
+_plane_show(void)
+{
+    volatile uint32_t * const k = (volatile uint32_t *)VA_COEFF, * const p = (volatile uint32_t *)VA_PARAM;
+    for (uint32_t i = 0; i < 24; i++) p[i] = _param[i];
+    for (uint32_t i = 0; i < 224; i++) k[i] = _coeff[i];
+    /* the ripples: turn each brightness's 15 colours round */
+    uint8_t step[16];
+    for (uint32_t i = 1; i < 16; i++) step[i] = wt_crest[(i * 4 + _time / 2) % 60];
+    volatile uint16_t *cram = (volatile uint16_t *)VDP2_CRAM(0);
+    for (uint32_t l = 0; l < 16; l++, cram += 16)
+        for (uint32_t i = 1; i < 16; i++) cram[i] = wt_ramp[l * 16 + step[i]];
+}
+
+/* The flame's light on each cell of water. In logs, so a cell is a look-up and an add. */
+static void
+_water_light(void)
+{
+    static int32_t was_x, was_z, was_g = -9999;
+    int32_t h = _light.y >> 5, b = (int32_t)_bright >> 3;
+    if (h < 0) h = 0; else if (h > 255) h = 255;
+    const int32_t gain = _bright ? wt_logh[h] + wt_logh[b > 255 ? 255 : b] : -4096;
+    if (gain == was_g && _light.x == was_x && _light.z == was_z) return;
+    was_g = gain; was_x = _light.x; was_z = _light.z;
+    /* cells are 25 cm; the distances take the flame's height in too */
+    const int32_t fx = _light.x + 8192, fz = _light.z + 8192, hh = (h * h) >> 6;       /* Q4 cells squared: h is 1/32 m */
+    volatile uint16_t *map = (volatile uint16_t *)VA_MAP;
+    const uint8_t *wet = wt_wet, *span = wt_span;
+    for (int32_t j = 0; j < 64; j++, map += 64, wet += 64, span += 2) {
+        const int32_t dz = ((j * 256 + 128) - fz) >> 6;                                 /* quarter cells */
+        const int32_t base = dz * dz + hh;
+        int32_t dx = ((span[0] * 256 + 128) - fx) >> 6;
+        const uint32_t row = (uint32_t)(j & 15) << 4;
+        for (int32_t i = span[0]; i < span[1]; i++, dx += 4) {
+            if (!wet[i]) continue;
+            const uint32_t d = (uint32_t)(dx * dx + base) >> 6;
+            int32_t v = 0;
+            if (d < 1024) {
+                v = ((wt_logd[d] + gain) >> 3) + 15 + 2;
+                if (v < 0) v = 0; else if (v > 15) v = 15;
+            }
+            map[i] = (uint16_t)((uint32_t)v << 12 | (row + (i & 15) + 1));
+        }
+    }
+}
+
+static void
+_plane_init(void)
+{
+    volatile uint16_t * const ch = (volatile uint16_t *)VA_CHARS;
+    for (uint32_t i = 0; i < WT_CHARS / 2; i++) ch[i] = (uint16_t)(wt_chars[i * 2] << 8 | wt_chars[i * 2 + 1]);
+    volatile uint16_t * const map = (volatile uint16_t *)VA_MAP;
+    for (uint32_t i = 0; i < 8192; i++) map[i] = 0;     /* the room's page and a blank one: character 0 is clear */
+
+    vdp2_ioregs_t * const r = vdp2_regs_get();
+    r->ramctl = (uint16_t)((r->ramctl & 0x7000) | 0x0300 | (1 << 0) | (2 << 2) | (3 << 4));
+    r->chctlb &= 0x00FF;                                /* cells, 1 x 1, 16 colours */
+    r->pncr = 0xC000 | (2 << 2);                        /* 1 word, 12-bit character numbers from 0x2000 */
+    r->plsz = (uint16_t)((r->plsz & 0x00FF) | (2 << 10));        /* a page a plane; nothing past the 4 x 4 */
+    r->mpofr = 0;
+    uint16_t * const mp = &r->mpabra;
+    for (uint32_t i = 0; i < 8; i++) mp[i] = 0x1111;
+    mp[2] = 0x1011;                                     /* plane F: the second along, the second down */
+    r->rpmd = 0;
+    r->rprctl = 0;
+    r->ktctl = 0x0001;                                  /* 2-word coefficients scaling x and y */
+    r->ktaof = 0;
+    r->rptau = 0;
+    r->rptal = 0x8000;
+    r->craofb &= 0xFFF8;
+    r->prir = 5;
+    r->prisa = (4 << 8) | 6;                            /* the room 6, the water 5, reflections 4 */
+#ifdef SYNC_TEST
+    r->ccrr = 0;
+#else
+    r->ccrr = 31 - WATER_KEEP;
+#endif
+}
+
+/* who has the colour calculation, and is the water there */
+static void
+_regs_set(void)
+{
+    vdp2_ioregs_t * const r = vdp2_regs_get();
+    r->bgon = (uint16_t)((r->bgon & ~0x1010) | (_water ? 0x0010 : 0));
+    r->ccctl = (uint16_t)((r->ccctl & ~0x0050) | 0x0010 | (_palettes ? 0 : 0x0040));
+}
+
+/* ------------------------------------------------------------------ drawing */
+
+/* The SH-2's divider works while the CPU gets on: start it, and collect 39 cycles later. */
+#define DIVU_DVSR (*(volatile int32_t *)0xFFFFFF00)
+#define DIVU_DVDNT (*(volatile int32_t *)0xFFFFFF04)
+
+static inline __always_inline void
+_vert_finish(vert_t *v)
+{
+    const int32_t x = v->x, y = v->y, z = v->z;
+    if (z < NEAR_Z) {
+        uint32_t code = 16;
+        const int32_t ex = z * EDGE_X, ey = z * EDGE_Y, x10 = x << 10, y10 = y << 10;
+        if (x10 < -ex) code |= 1;
+        if (x10 > ex) code |= 2;
+        if (y10 < -ey) code |= 4;
+        if (y10 > ey) code |= 8;
+        v->code = code;
+        return;
+    }
+    DIVU_DVSR = z;
+    DIVU_DVDNT = FOCAL_X << 16;
+    uint32_t code = 0;
+    const int32_t ex = z * EDGE_X, ey = z * EDGE_Y, x10 = x << 10, y10 = y << 10;
+    if (x10 < -ex) code |= 1;
+    if (x10 > ex) code |= 2;
+    if (y10 < -ey) code |= 4;
+    if (y10 > ey) code |= 8;
+    v->code = code;
+    const int32_t rz = DIVU_DVDNT << 8;
+    int32_t px = _mulhi(x << 8, rz), py = _mulhi(_mulhi(y << 12, ASPECT_Q28), rz);
+    if (code) {
+        if (px < -900) px = -900; else if (px > 900) px = 900;
+        if (py < -900) py = -900; else if (py > 900) py = 900;
+    }
+    v->sx = (int16_t)(CX + px);
+    v->sy = (int16_t)(CY - py);
+}
+
+/* a direction or an offset, world to camera */
+static inline vec_t
+_turn(int32_t x, int32_t y, int32_t z)
+{
+    x <<= 4; y <<= 4; z <<= 4;
+    const int32_t f = (_mulhi(x, _s14) + _mulhi(z, _c14)) << 4;
+    return (vec_t){ _mulhi(x, _c14) - _mulhi(z, _s14), _mulhi(y, _cp14) + _mulhi(f, _sp14), _mulhi(f, _cp14) - _mulhi(y, _sp14) };
+}
+
+static void
+_transform(void)
+{
+    const int16_t *p = wt_vert;
+    for (uint32_t i = 0; i < WT_VERTS; i++, p += 3) {
+        const int32_t dx = (p[0] - _cam.x) << 4, dz = (p[2] - _cam.z) << 4;
+        const int32_t x = _mulhi(dx, _c14) - _mulhi(dz, _s14);
+        const int32_t f = (_mulhi(dx, _s14) + _mulhi(dz, _c14)) << 4;
+        const int32_t fs = _mulhi(f, _sp14), fc = _mulhi(f, _cp14);
+        const int32_t y0 = (p[1] - _cam.y) << 4, y1 = (-p[1] - _cam.y) << 4;
+        vert_t *v = &_v[0][i];
+        v->x = x; v->y = _mulhi(y0, _cp14) + fs; v->z = fc - _mulhi(y0, _sp14);
+        _vert_finish(v);
+        /* the reflection sways, more the higher it is; still at the waterline, where it meets the rock */
+        const int32_t h = p[1] > 1024 ? 1024 : p[1];
+        v = &_v[1][i];
+        v->x = x + ((_sin((int32_t)(_time * 40) + p[1] * 2 + p[0]) * h) >> 19);
+        v->y = _mulhi(y1, _cp14) + fs; v->z = fc - _mulhi(y1, _sp14);
+        _vert_finish(v);
+    }
+}
+
+/* One command, linked into its depth bucket: set 1 is the reflection, drawn first. */
+static inline __always_inline vdp1_cmdt_t *
+_cmd(uint32_t under, uint32_t bk)
+{
+    const uint32_t i = _ncmd++;
+    vdp1_cmdt_t * const m = &_cmdts[i];
+    if (bk >= NBUCKETS) bk = NBUCKETS - 1;
+    uint16_t * const h = &_head[under][bk];
+    if (*h == NO_CMD) _tail[under][bk] = (uint16_t)i;
+    m->cmd_link = (uint16_t)(*h << 2);
+    *h = (uint16_t)i;
+    return m;
+}
+
+static inline __always_inline void
+_emit(const vert_t *a, const vert_t *b, const vert_t *c, const vert_t *d, uint32_t tex, uint32_t size, uint32_t colr)
+{
+    if (_ncmd >= MAX_CMDS - 16) return;
+    const bool under = (colr & UNDER) != 0;
+    vdp1_cmdt_t * const m = _cmd(under, (uint32_t)(a->z + b->z + c->z + d->z) >> 9);
+    m->cmd_pmod = _w_pmod;
+    m->cmd_colr = (uint16_t)colr;
+    if (size) {
+        m->cmd_ctrl = _w_ctrl;
+        m->cmd_srca = (uint16_t)(_palettes ? _tex0[1] + (tex >> 4) : _tex0[0] + (tex >> 3));
+        m->cmd_size = (uint16_t)(size >> 3 << 8 | size);
+    } else m->cmd_ctrl = _w_poly;
+    m->cmd_xa = a->sx; m->cmd_ya = a->sy;
+    m->cmd_xb = b->sx; m->cmd_yb = b->sy;
+    m->cmd_xc = c->sx; m->cmd_yc = c->sy;
+    m->cmd_xd = d->sx; m->cmd_yd = d->sy;
+}
+
+/* what the pass being built uses: the room or its reflection */
+static struct {
+    const vert_t *v;
+    const uint16_t *level;
+    uint32_t bits;              /* added to the colour word */
+    vec_t light;                /* camera space */
+} _p;
+
+static inline uint32_t
+_level_of(uint32_t light)
+{
+    light >>= 2;
+    return _p.level[light > 1024 ? 1024 : light];
+}
+
+/* A quad near the camera, as n x n pieces. The pieces are small enough that one reaching behind the
+ * near plane is always off the side of the screen, so those are just dropped. */
+static inline __always_inline void
+_split(uint32_t q, const uint16_t *vi, const uint32_t sh, uint32_t base, uint32_t gain)
+{
+    static vert_t g[5][5];
+    const int32_t n = 1 << sh;
+    const vert_t *A = &_p.v[vi[0]], *B = &_p.v[vi[1]], *C = &_p.v[vi[2]], *D = &_p.v[vi[3]];
+    int32_t lx = A->x * n, ly = A->y * n, lz = A->z * n, rx = B->x * n, ry = B->y * n, rz = B->z * n;
+    const int32_t dlx = D->x - A->x, dly = D->y - A->y, dlz = D->z - A->z;
+    const int32_t drx = C->x - B->x, dry = C->y - B->y, drz = C->z - B->z;
+    for (int32_t v = 0; v <= n; v++) {
+        int32_t x = lx * n, y = ly * n, z = lz * n;
+        const int32_t sx = rx - lx, sy = ry - ly, sz = rz - lz;
+        for (int32_t u = 0; u <= n; u++) {
+            vert_t * const o = &g[v][u];
+            o->x = x >> (2 * sh); o->y = y >> (2 * sh); o->z = z >> (2 * sh);
+            _vert_finish(o);
+            x += sx; y += sy; z += sz;
+        }
+        lx += dlx; ly += dly; lz += dlz;
+        rx += drx; ry += dry; rz += drz;
+    }
+    const int16_t *nw = &wt_normal[q * 3];
+    const vec_t nc = _turn(nw[0], _p.bits & UNDER ? -nw[1] : nw[1], nw[2]);
+    const uint32_t bounce = (uint32_t)_indirect[q];
+    const uint16_t *tb = &wt_tex_base[wt_mat[q] * 12 + sh * 5];
+    const bool solid = wt_solid[q];
+    uint32_t cell = 0;
+    for (int32_t v = 0; v < n; v++)
+        for (int32_t u = 0; u < n; u++, cell++) {
+            const vert_t *a = &g[v][u], *b = a + 1, *c = b + 5, *d = a + 5;
+            if ((a->code & b->code & c->code & d->code) || ((a->code | b->code | c->code | d->code) & 16)) continue;
+            const uint32_t e = _arrow(nc.x, nc.y, nc.z,
+                                      _p.light.x - ((a->x + b->x + c->x + d->x) >> 2),
+                                      _p.light.y - ((a->y + b->y + c->y + d->y) >> 2),
+                                      _p.light.z - ((a->z + b->z + c->z + d->z) >> 2));
+            const uint32_t lv = _level_of(((e + bounce) * gain) >> 8);
+            if (lv == 0xFFFF) {
+                if (solid) { _nblack++; _emit(a, b, c, d, 0, 0, BLACK | (_p.bits & UNDER)); } else _ndark++;
+                continue;
+            }
+            const int32_t z = a->z;
+            const uint32_t colr = base + lv;
+            if (sh == 2) {
+                if (z < 4864) _emit(a, b, c, d, tb[0] + (cell << 8), 16, colr);
+                else _emit(a, b, c, d, tb[1] + (cell << 6), 8, colr);
+            } else {
+                if (z < 4864) _emit(a, b, c, d, tb[0] + (cell << 10), 32, colr);
+                else if (z < 9728) _emit(a, b, c, d, tb[1] + (cell << 8), 16, colr);
+                else _emit(a, b, c, d, tb[2] + (cell << 6), 8, colr);
+            }
+        }
+}
+
+static void __noinline _split4(uint32_t q, const uint16_t *vi, uint32_t base, uint32_t gain) { _split(q, vi, 2, base, gain); }
+static void __noinline _split2(uint32_t q, const uint16_t *vi, uint32_t base, uint32_t gain) { _split(q, vi, 1, base, gain); }
+
+/* The room (under = 0), or its reflection. A quad too dark to see isn't drawn, unless something lit could
+ * show behind it: then it's plain black. */
+static void
+_build(uint32_t under)
+{
+    _p.v = _v[under];
+    _p.light = _light_cam[under];
+    _p.bits = under ? UNDER : 0;
+    _p.level = _palettes ? wt_level_b : (under && _water) ? wt_level_copies : wt_level_a;
+    const uint32_t mat_step = _palettes ? 512 : 256;
+    const uint32_t base0 = (_palettes ? CRAM_B : CRAM_A) + _p.bits;
+    /* reflections are dim and wavy: a step coarser */
+    const uint32_t det = under && _detail ? _detail - 1 : _detail;
+    const int32_t z4 = _split_z[det][0], z2 = _split_z[det][1];
+
+    const uint16_t *vi = wt_quad;
+    const int16_t *c = wt_cen, *n = wt_normal;
+    for (uint32_t q = 0; q < WT_QUADS; q++, vi += 4, c += 3, n += 3) {
+        const vert_t *A = &_p.v[vi[0]], *B = &_p.v[vi[1]], *C = &_p.v[vi[2]], *D = &_p.v[vi[3]];
+        if (A->code & B->code & C->code & D->code) continue;
+        const int32_t cy = under ? -c[1] : c[1], ny = under ? -n[1] : n[1];
+        if (n[0] * ((_cam.x - c[0]) >> 2) + ny * ((_cam.y - cy) >> 2) + n[2] * ((_cam.z - c[2]) >> 2) <= 0) continue;
+        int32_t z = A->z, zz = A->z;
+        if (B->z < z) z = B->z;
+        if (C->z < z) z = C->z;
+        if (D->z < z) z = D->z;
+        if (B->z > zz) zz = B->z;
+        if (C->z > zz) zz = C->z;
+        if (D->z > zz) zz = D->z;
+        uint32_t gain = 256;
+        if (under) {            /* the flatter you look across the water, the more it reflects */
+            int32_t t = zz > NEAR_Z ? ((_cam.y - cy) << 4) / zz : 63;
+            gain = wt_fresnel[t < 0 ? 0 : t > 63 ? 63 : t];
+        }
+        const uint32_t base = base0 + wt_mat[q] * mat_step;
+        if (z < z4 || z < NEAR_Z) { _split4(q, vi, base, gain); continue; }
+        if (z < z2) { _split2(q, vi, base, gain); continue; }
+        const uint32_t lv = _level_of((((uint32_t)_direct[q] + (uint32_t)_indirect[q]) * gain) >> 8);
+        if (lv == 0xFFFF) {
+            if (wt_solid[q]) { _nblack++; _emit(A, B, C, D, 0, 0, BLACK | _p.bits); } else _ndark++;
+            continue;
+        }
+        static const uint8_t size[4] = { 64, 32, 16, 8 };
+        const uint32_t k = z < 4864 ? 0 : z < 9728 ? 1 : z < 19456 ? 2 : 3;    /* 48, 24, 12 pixels a metre */
+        _emit(A, B, C, D, wt_tex_base[wt_mat[q] * 12 + k], size[k], base + lv);
+    }
+}
+
+static void
+_rgb_quad(vdp1_cmdt_t *c, const int16_vec2_t *v, uint32_t grd)
+{
+    static const vdp1_cmdt_draw_mode_t gouraud = { .cc_mode = 4 };
+    const uint16_t link = c->cmd_link;
+    memset(c, 0, sizeof(*c));
+    vdp1_cmdt_polygon_set(c);
+    vdp1_cmdt_color_set(c, RGB1555(1, 16, 16, 16));     /* gouraud's 16 is neutral: the tables are the colours */
+    vdp1_cmdt_draw_mode_set(c, gouraud);
+    vdp1_cmdt_vtx_set(c, v);
+    vdp1_cmdt_gouraud_base_set(c, (vdp1_vram_t)&_vram.gouraud_base[grd]);
+    vdp1_cmdt_link_type_set(c, VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
+    c->cmd_link = link;
+}
+
+#define DIAMOND(x, y, s, up) { INT16_VEC2_INITIALIZER((int16_t)(x), (int16_t)((y) - (up) * (s))), INT16_VEC2_INITIALIZER((int16_t)((x) + (s)), (int16_t)(y)), \
+                               INT16_VEC2_INITIALIZER((int16_t)(x), (int16_t)((y) + (s))), INT16_VEC2_INITIALIZER((int16_t)((x) - (s)), (int16_t)(y)) }
+
+static void
+_flames(void)
+{
+    if (_bright == 0) return;
+    if (_light_cam[0].z >= NEAR_Z) {
+        vert_t f = { .x = _light_cam[0].x, .y = _light_cam[0].y, .z = _light_cam[0].z };
+        _vert_finish(&f);
+        if (!f.code) {
+            int32_t s = (12 * 1024) / f.z;
+            if (s < 2) s = 2;
+            if (s > 24) s = 24;
+            const uint32_t bk = (uint32_t)f.z >> 7;
+            const int16_vec2_t in[4] = DIAMOND(f.sx, f.sy, (s + 1) / 2, 2), out[4] = DIAMOND(f.sx, f.sy, s, 2);
+            _rgb_quad(_cmd(0, bk), in, 1);              /* a bucket is last in, first drawn */
+            _rgb_quad(_cmd(0, bk), out, 0);
+        }
+    }
+    /* its reflection: slivers down the water towards you, swaying. RGB can't go under the water, so flat colours */
+    if (_light_cam[1].z >= NEAR_Z) {
+        vert_t f = { .x = _light_cam[1].x, .y = _light_cam[1].y, .z = _light_cam[1].z };
+        _vert_finish(&f);
+        if (f.code & 3) return;
+        int32_t s = (12 * 1024) / f.z;
+        if (s < 2) s = 2;
+        if (s > 24) s = 24;
+        const uint32_t bk = (uint32_t)f.z >> 7;
+        for (int32_t i = -2; i < 6; i++) {
+            const int32_t w = i < 0 ? s + i * s / 3 : s - i * s / 7;
+            if (w < 1) continue;
+            const int32_t x = f.sx + ((_sin((int32_t)_time * 90 + i * 900) * (s + 2)) >> 16), y = f.sy + i * s * 3 / 4;
+            const int32_t hh = s / 3 + 1;
+            const int16_vec2_t v[4] = { INT16_VEC2_INITIALIZER((int16_t)x, (int16_t)(y - hh)), INT16_VEC2_INITIALIZER((int16_t)(x + w), (int16_t)y),
+                                        INT16_VEC2_INITIALIZER((int16_t)x, (int16_t)(y + hh)), INT16_VEC2_INITIALIZER((int16_t)(x - w), (int16_t)y) };
+            vdp1_cmdt_t * const m = _cmd(1, bk);
+            m->cmd_ctrl = _w_poly; m->cmd_pmod = _w_pmod;
+            m->cmd_colr = (uint16_t)(UNDER | (CRAM_FLAT + (i < 0 ? 2 : i < 3 ? 1 : 2)));
+            vdp1_cmdt_vtx_set(m, v);
+        }
+    }
+}
+
+/* Join the buckets far to near: the reflection, then the room, then the hands' stand-in. */
+static void
+_finish(void)
+{
+    uint16_t *link = &_cmdts[FIRST - 1].cmd_link;
+    for (int32_t u = 1; u >= 0; u--)
+        for (int32_t b = NBUCKETS - 1; b >= 0; b--) {
+            if (_head[u][b] == NO_CMD) continue;
+            *link = (uint16_t)(_head[u][b] << 2);
+            link = &_cmdts[_tail[u][b]].cmd_link;
+        }
+    *link = (uint16_t)(_ncmd << 2);
+    static const int16_vec2_t hand[4] = {
+        INT16_VEC2_INITIALIZER(236, 176), INT16_VEC2_INITIALIZER(284, 164),
+        INT16_VEC2_INITIALIZER(319, 223), INT16_VEC2_INITIALIZER(224, 223)
+    };
+    _cmdts[_ncmd].cmd_link = (uint16_t)((_ncmd + 1) << 2);
+    _rgb_quad(&_cmdts[_ncmd++], hand, 2);
+    memset(&_cmdts[_ncmd], 0, sizeof(vdp1_cmdt_t));
+    vdp1_cmdt_end_set(&_cmdts[_ncmd++]);
+    _list.count = (uint16_t)_ncmd;
+}
+
+static void
+_video_init(void)
+{
+    static const int16_vec2_t clip = INT16_VEC2_INITIALIZER(319, 223);
+    static const int16_vec2_t local = INT16_VEC2_INITIALIZER(0, 0);
+
+    /* draw only once a list has fully arrived (see saturn/boot) */
+    vdp1_sync_interval_set(-1);
+    vdp1_vram_partitions_set(MAX_CMDS + 8, (WT_TEX_A + WT_TEX_B + 31) & ~31, 16, 1);
+    vdp1_vram_partitions_get(&_vram);
+    memcpy((void *)_vram.texture_base, wt_tex_a, WT_TEX_A);
+    memcpy((void *)((uintptr_t)_vram.texture_base + WT_TEX_A), wt_tex_b, WT_TEX_B);
+    _tex0[0] = (uint16_t)(((uintptr_t)_vram.texture_base >> 3) & 0xFFFF);
+    _tex0[1] = (uint16_t)(_tex0[0] + WT_TEX_A / 8);
+    static const rgb1555_t g[3][4] = {
+        { RGB1555_INITIALIZER(1, 20, 5, 0), RGB1555_INITIALIZER(1, 31, 14, 2), RGB1555_INITIALIZER(1, 31, 18, 4), RGB1555_INITIALIZER(1, 31, 14, 2) },
+        { RGB1555_INITIALIZER(1, 31, 20, 6), RGB1555_INITIALIZER(1, 31, 28, 14), RGB1555_INITIALIZER(1, 31, 31, 26), RGB1555_INITIALIZER(1, 31, 28, 14) },
+        { RGB1555_INITIALIZER(1, 14, 8, 4), RGB1555_INITIALIZER(1, 31, 21, 12), RGB1555_INITIALIZER(1, 12, 7, 4), RGB1555_INITIALIZER(1, 3, 2, 1) }
+    };
+    for (uint32_t i = 0; i < 3; i++)
+        for (uint32_t k = 0; k < 4; k++) _vram.gouraud_base[i].colors[k] = g[i][k];
+
+    volatile uint16_t * const cram = (volatile uint16_t *)VDP2_CRAM(0);
+    for (uint32_t i = 0; i < 512; i++) cram[CRAM_A + i] = wt_cram_a[i];
+    for (uint32_t i = 0; i < WT_CRAM_B; i++) cram[CRAM_B + i] = wt_cram_b[i];
+    cram[BLACK] = 0x8000;
+    cram[CRAM_FLAT + 1] = 0x8000 | 18 << 10 | 30 << 5 | 31;
+    cram[CRAM_FLAT + 2] = 0x8000 | 3 << 10 | 16 << 5 | 31;
+
+    /* sprite colour calculation against the black back screen; ratio 0 = 31:1, 31 = 0:32 */
+    vdp2_ioregs_t * const r = vdp2_regs_get();
+    r->spctl = (uint16_t)((r->spctl & ~0x3700) | (6 << 8));
+    r->ccrsa = (uint16_t)((31 - wt_keep[1]) << 8 | (31 - wt_keep[0]));
+    r->ccrsb = (uint16_t)((31 - wt_keep[3]) << 8 | (31 - wt_keep[2]));
+    r->ccrsc = (uint16_t)((31 - wt_keep[5]) << 8 | (31 - wt_keep[4]));
+    r->ccrsd = (uint16_t)((31 - wt_keep[7]) << 8 | (31 - wt_keep[6]));
+    _plane_init();
+    _regs_set();
+    vdp2_sync();                    /* sends the registers */
+    vdp2_sync_wait();
+
+    memset(_cmdts, 0, sizeof(_cmdts));
+    vdp1_cmdt_system_clip_coord_set(&_cmdts[0]);
+    vdp1_cmdt_vtx_system_clip_coord_set(&_cmdts[0], clip);
+    vdp1_cmdt_local_coord_set(&_cmdts[1]);
+    vdp1_cmdt_vtx_local_coord_set(&_cmdts[1], local);
+    vdp1_cmdt_link_type_set(&_cmdts[1], VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
+}
+
+/* the words every rock quad shares: every index is a colour (no transparent 0, no end codes) */
+static void
+_words_set(void)
+{
+    const vdp1_cmdt_draw_mode_t mode = {
+        .cc_mode = 0, .color_mode = _palettes ? VDP1_CMDT_CM_CB_16 : VDP1_CMDT_CM_CB_64, .trans_pixel_disable = 1, .end_code_disable = 1
+    };
+    vdp1_cmdt_t t;
+    memset(&t, 0, sizeof(t));
+    vdp1_cmdt_distorted_sprite_set(&t);
+    vdp1_cmdt_draw_mode_set(&t, mode);
+    vdp1_cmdt_link_type_set(&t, VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
+    _w_ctrl = t.cmd_ctrl;
+    _w_pmod = t.cmd_pmod;
+    memset(&t, 0, sizeof(t));
+    vdp1_cmdt_polygon_set(&t);
+    vdp1_cmdt_link_type_set(&t, VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
+    _w_poly = t.cmd_ctrl;
+}
+
+/* ------------------------------------------------------------------ the arrow, and where you can walk */
+
+enum { HELD, FLYING, OUT, LIGHTING };
+
+/* Has it met the water, or a wall? Behind (or within 8 cm of) a quad whose middle is under 0.9 m away. */
+static bool
+_hit(const vec_t *p)
+{
+    if (p->y < 30 || p->y > 4700) return true;
+    const int16_t *c = wt_cen, *n = wt_normal;
+    for (uint32_t q = 0; q < WT_QUADS; q++, c += 3, n += 3) {
+        const int32_t dx = p->x - c[0], dy = p->y - c[1], dz = p->z - c[2];
+        if (dx > 922 || dx < -922 || dz > 922 || dz < -922) continue;
+        if (dx * dx + dy * dy + dz * dz > 850000) continue;
+        if (n[0] * dx + n[1] * dy + n[2] * dz < 82 * 16384) return true;
+    }
+    return false;
+}
+
+static bool
+_clear(int32_t x, int32_t z)
+{
+    const int32_t px = x - WT_PILLAR_X, pz = z - WT_PILLAR_Z, sx = x - WT_STUMP_X, sz = z - WT_STUMP_Z;
+    if (px * px + pz * pz < 1400 * 1400 || sx * sx + sz * sz < 1400 * 1400 || z < -5000) return false;
+    /* the wall, 0.9 m in: the nearest of its 64 directions */
+    int32_t best = -0x7FFFFFFF, at = 0;
+    for (int32_t i = 0; i < 64; i++) {
+        const int32_t d = x * _cos(i * 64) + z * _sin(i * 64);
+        if (d > best) { best = d; at = i; }
+    }
+    return (best >> 14) < wt_wall_r[at] - 920;
+}
+
+int
+main(void)
+{
+    dbgio_init();
+    dbgio_dev_default_init(DBGIO_DEV_VDP2_ASYNC);
+    dbgio_dev_font_load();
+    dbgio_printf("\x1b[H\x1b[2J");
+    dbgio_flush();
+    _video_init();
+    _words_set();
+
+    _lt = (lt1_system){
+        .num_patches = WT_QUADS, .link_start = wt_link_start, .link_patch = wt_link_patch, .link_weight = wt_link_weight,
+        .direct = _direct, .indirect = _indirect, .out = _out
+    };
+    for (uint32_t q = 0; q < WT_QUADS; q++) _direct[q] = _indirect[q] = 0;
+    _sweeps = _slave_up = 0;
+    cpu_dual_comm_mode_set(CPU_DUAL_ENTRY_ICI);
+    cpu_dual_slave_set(_slave_entry);
+    while (!_slave_up) {
+        cpu_dual_slave_notify();
+        for (volatile uint32_t i = 0; i < 2000; i++) { }
+    }
+    cpu_frt_init(CPU_FRT_CLOCK_DIV_128);                /* 4.77 us a tick */
+    scu_ic_ihr_set(SCU_IC_INTERRUPT_SPRITE_END, _sprite_end);
+    scu_ic_mask_chg(~SCU_IC_MASK_SPRITE_END, SCU_IC_MASK_NONE);
+
+    smpc_peripheral_digital_t pad;
+    memset(&pad, 0, sizeof(pad));
+    int32_t yaw = _views[0][2], pitch = 0, state = HELD, fade = 256;
+    _cam.x = _views[0][0] * 1024 / 100;
+    _cam.z = _views[0][1] * 1024 / 100;
+    uint32_t last = _vblanks, t0 = last, s0 = 0, frames = 0;
+    uint32_t t_light = 0, t_build = 0, t_vdp1 = 0, t_water = 0, t_waters = 0, quads = 0;
+    uint16_t was = 0;
+    bool hud = true, table = false;
+    int32_t sv = -1, keep_x = 0, keep_z = 0, keep_yaw = 0, keep_pitch = 0;
+    uint32_t keep_detail = DETAIL;
+    static survey_t survey[4];
+#ifdef SURVEY
+    sv = 0;
+    keep_x = _cam.x; keep_z = _cam.z;
+#endif
+#ifdef NO_HUD
+    hud = false;
+#endif
+
+    while (true) {
+        smpc_peripheral_process();
+        smpc_peripheral_digital_port(1, &pad);
+        const uint16_t b = pad.pressed.raw, hit = b & ~was;     /* libyaul: "pressed" = down now */
+        was = b;
+        const uint32_t now = _vblanks;
+        int32_t dt = (int32_t)(now - last);
+        last = now;
+        if (dt < 1) dt = 1;
+        if (dt > 6) dt = 6;
+        _time = now;
+
+        if (b & PERIPHERAL_DIGITAL_LEFT) yaw -= 15 * dt;
+        if (b & PERIPHERAL_DIGITAL_RIGHT) yaw += 15 * dt;
+        if (b & PERIPHERAL_DIGITAL_L) pitch -= 10 * dt;
+        if (b & PERIPHERAL_DIGITAL_R) pitch += 10 * dt;
+        if (hit & PERIPHERAL_DIGITAL_Z) _detail = (_detail + 1) & 3;
+        if (hit & PERIPHERAL_DIGITAL_START) {
+            hud = !hud;
+            if (!hud) { dbgio_printf("\x1b[H\x1b[2J"); dbgio_flush(); vdp2_sync(); }
+        }
+        bool swap = false;
+        if (hit & PERIPHERAL_DIGITAL_B) { _palettes = !_palettes; _words_set(); swap = true; }
+        if (hit & PERIPHERAL_DIGITAL_X) { _water = !_water; swap = true; }
+        bool shoot = (hit & (PERIPHERAL_DIGITAL_A | PERIPHERAL_DIGITAL_C)) != 0;
+#ifdef AUTO_SHOOT
+        shoot = true;
+#endif
+#ifdef AUTO_TURN
+        yaw += 15 * dt;
+#endif
+#ifdef VIEW
+        _cam.x = _views[VIEW][0] * 1024 / 100; _cam.z = _views[VIEW][1] * 1024 / 100;
+  #ifndef AUTO_TURN
+        yaw = _views[VIEW][2];
+  #endif
+#endif
+#ifdef HOLD_YAW
+        yaw = HOLD_YAW;
+#endif
+#ifdef HOLD_PITCH
+        pitch = HOLD_PITCH;
+#endif
+#ifdef SYNC_TEST        /* nod every picture, under solid water: a reflection showing means the plane came late or early */
+        pitch = frames & 1 ? 220 : 60;
+#endif
+        if (table && hit) table = false;
+        if (sv < 0 && (hit & PERIPHERAL_DIGITAL_Y) && state == HELD) {
+            sv = 0; keep_x = _cam.x; keep_z = _cam.z; keep_yaw = yaw; keep_pitch = pitch; keep_detail = _detail;
+        }
+        if (sv >= 0) {
+            _detail = (uint32_t)(sv / SURVEY_FRAMES);
+            const int32_t i = sv % SURVEY_FRAMES;
+            _cam.x = _views[i / 12][0] * 1024 / 100; _cam.z = _views[i / 12][1] * 1024 / 100;
+            yaw = (i % 12) * 4096 / 12;
+            pitch = 0;
+            shoot = false;
+        }
+        if (pitch < -500) pitch = -500;
+        if (pitch > 500) pitch = 500;
+
+        const uint16_t f0 = cpu_frt_count_get();
+        const int32_t s = _sin(yaw), c = _cos(yaw), sp = _sin(pitch), cp = _cos(pitch);
+        const int32_t go = (b & PERIPHERAL_DIGITAL_UP ? 34 * dt : 0) - (b & PERIPHERAL_DIGITAL_DOWN ? 34 * dt : 0);     /* 2 m/s */
+        if (go && sv < 0) {     /* slide along what's in the way */
+            const int32_t x = _cam.x + ((s * go) >> 14), z = _cam.z + ((c * go) >> 14);
+            if (_clear(x, z)) { _cam.x = x; _cam.z = z; }
+            else if (_clear(x, _cam.z)) _cam.x = x;
+            else if (_clear(_cam.x, z)) _cam.z = z;
+        }
+        /* eyes 1.5 m over the ledge (0.3 m above the water), or the bed (0.5 m under it) */
+        int32_t depth = (_cam.z + 2660) * 820 / 1024;
+        if (depth < 0) depth = 0; else if (depth > 820) depth = 820;
+        _cam.y = 1843 - depth;
+        _s14 = s << 14; _c14 = c << 14; _sp14 = sp << 14; _cp14 = cp << 14;
+
+        const vec_t fwd = { (s * cp) >> 14, -sp, (c * cp) >> 14 };
+        if (state == HELD || state == LIGHTING) {               /* 0.35 right, 0.25 down, 0.5 forward */
+            _light.x = _cam.x + ((c * 358 + fwd.x * 512) >> 14);
+            _light.y = _cam.y - 256 + ((fwd.y * 512) >> 14);
+            _light.z = _cam.z + ((fwd.z * 512 - s * 358) >> 14);
+        }
+        if (state == HELD && shoot) {                           /* 26 m/s */
+            state = FLYING;
+            _vel.x = (fwd.x * 444) >> 14; _vel.y = 10 + ((fwd.y * 444) >> 14); _vel.z = (fwd.z * 444) >> 14;
+        } else if (state == FLYING) {
+            for (int32_t i = 0; i < dt * 2 && state == FLYING; i++) {
+                const vec_t n = { _light.x + _vel.x / 2, _light.y + _vel.y / 2, _light.z + _vel.z / 2 };
+                if (_hit(&n)) { state = OUT; fade = 256; } else _light = n;
+            }
+            static int32_t fall = 0;
+            fall += dt;
+            while (fall >= 4) { _vel.y -= 3; fall -= 4; }       /* 2.5 m/s2: it's an arrow, not a stone */
+        } else if (state == OUT) {
+            fade -= 8 * dt;
+            if (fade <= 0) { fade = 0; state = LIGHTING; }
+        } else if (state == LIGHTING) {
+            fade += 14 * dt;
+            if (fade >= 256) { fade = 256; state = HELD; }
+        }
+        _bright = (uint32_t)fade;
+#ifndef VIEW
+        _bright = (_bright * (uint32_t)(256 + ((_sin((int32_t)(now * 142)) * 18 + _sin((int32_t)(now * 323)) * 13) >> 14))) >> 8;
+#endif
+        _light_cam[0] = _turn(_light.x - _cam.x, _light.y - _cam.y, _light.z - _cam.z);
+        _light_cam[1] = _turn(_light.x - _cam.x, -_light.y - _cam.y, _light.z - _cam.z);
+
+        _light_patches();
+        const uint16_t f1 = cpu_frt_count_get();
+        _transform();
+        for (uint32_t i = 0; i < NBUCKETS; i++) _head[0][i] = _head[1][i] = NO_CMD;
+        _ncmd = FIRST;
+        _ndark = _nblack = 0;
+        _build(1);
+        _nunder = _ncmd - FIRST;
+        _build(0);
+        _flames();
+        quads = _ncmd - FIRST;
+        _finish();
+        _plane_build();
+        const uint16_t f2 = cpu_frt_count_get();
+        t_light += (uint16_t)(f1 - f0);
+        t_build += (uint16_t)(f2 - f1);
+
+        vdp1_sync_wait();                                       /* the last list is drawn, and up on the screen */
+        static uint16_t t_start = 0;
+        const uint32_t took = _drawn ? (uint16_t)(_t_drawn - t_start) : 0;
+        t_vdp1 += took;
+        if (sv >= 0) {
+            survey_t * const w = &survey[_detail];
+            const uint32_t cpu = (uint16_t)(f2 - f0) + t_water;     /* the water's is the frame before's */
+            if (sv % SURVEY_FRAMES == 0) memset(w, 0, sizeof(*w));
+            else {                                              /* the draw time is the frame before's */
+                w->draw += took;
+                if (took > w->draw_max) w->draw_max = took;
+            }
+            w->cpu += cpu; w->quads += quads;
+            if (cpu > w->cpu_max) w->cpu_max = cpu;
+            if (quads > w->quads_max) w->quads_max = quads;
+            if (++sv == SURVEY_FRAMES * 4) {
+                sv = -1; table = true;
+                _cam.x = keep_x; _cam.z = keep_z; yaw = keep_yaw; pitch = keep_pitch; _detail = keep_detail;
+                dbgio_printf("\x1b[H\x1b[2JSURVEY %s  average   worst\n", _palettes ? "PAL" : "SHR");
+                for (uint32_t d = 0; d < 4; d++) {
+                    const survey_t *y = &survey[d];
+                    #define N SURVEY_FRAMES
+                    #define US(t) ((t) * 477 / 100)
+                    dbgio_printf("detail %lu quads %6lu  %6lu\n   draw us    %6lu  %6lu\n   cpu us     %6lu  %6lu\n",
+                                 d, y->quads / N, y->quads_max, US(y->draw / (N - 1)), US(y->draw_max), US(y->cpu / N), US(y->cpu_max));
+                }
+                dbgio_printf("any button: back\n");
+                dbgio_flush();
+                vdp2_sync();
+            }
+        }
+        const uint16_t f3 = cpu_frt_count_get();
+        /* The plane has to change with the picture it was worked out for: this list shows after the next wait. */
+        static uint32_t next_c[224], next_p[24];
+        static bool ready = false;
+        if (ready) {
+            uint32_t tmp[24];
+            memcpy(tmp, _param, sizeof(tmp)); memcpy(_param, next_p, sizeof(tmp)); memcpy(next_p, tmp, sizeof(tmp));
+            for (uint32_t i = 0; i < 224; i++) { const uint32_t t = _coeff[i]; _coeff[i] = next_c[i]; next_c[i] = t; }
+            _plane_show();
+        } else { memcpy(next_c, _coeff, sizeof(next_c)); memcpy(next_p, _param, sizeof(next_p)); ready = true; }
+        _water_light();
+        t_water = (uint16_t)(cpu_frt_count_get() - f3);
+        t_waters += t_water;
+
+        vdp1_sync_cmdt_list_put(&_list, 0);
+        vdp1_sync_put_wait();
+        _drawn = false;
+        t_start = cpu_frt_count_get();
+        vdp1_sync_render();
+        vdp1_sync();
+        if (swap) { _regs_set(); vdp2_sync(); }
+
+        frames++;
+        const uint32_t el = _vblanks - t0;
+        if (el >= 60) {
+            const uint32_t sw = _sweeps;
+            /* tenths of a millisecond a frame: 1 tick = 4.77 us */
+            #define MS10(t) ((t) * 477 / (frames * 10000))
+            const uint32_t l = MS10(t_light), bu = MS10(t_build), v = MS10(t_vdp1), wa = MS10(t_waters);
+            if (hud && !table) {
+                dbgio_printf("\x1b[H\x1b[2J%lu fps  %lu quads (%lu mirrored)\n"
+                             "draw %lu.%lu lit %lu.%lu build %lu.%lu water %lu.%lu\n"
+                             "B %s  X water %s  Z detail %lu\n",
+                             (frames * 60 + el / 2) / el, quads, _nunder, v / 10, v % 10, l / 10, l % 10, bu / 10, bu % 10, wa / 10, wa % 10,
+                             _palettes ? "PALETTES" : "SHARED", _water ? "on" : "off", _detail);
+                dbgio_flush();
+                vdp2_sync();
+            }
+            s0 = sw; t0 += el; frames = 0;
+            t_light = t_build = t_vdp1 = t_waters = 0;
+        }
+    }
+    (void)s0;
+    return 0;
+}
+
+void
+user_init(void)
+{
+    smpc_peripheral_init();
+    vdp2_tvmd_display_res_set(VDP2_TVMD_INTERLACE_NONE, VDP2_TVMD_HORZ_NORMAL_A, VDP2_TVMD_VERT_224);
+    vdp2_cram_mode_set(1);                              /* 2048 colours, 15-bit */
+    vdp2_scrn_back_color_set(VDP2_VRAM_ADDR(3, 0x01FFFE), RGB1555(1, 0, 0, 0));
+    vdp2_sprite_priority_set(0, 6);
+    vdp_sync_vblank_out_set(_vblank_out, NULL);
+    vdp2_tvmd_display_set();
+    vdp2_sync();
+    vdp2_sync_wait();
+}

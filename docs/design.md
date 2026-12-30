@@ -10,7 +10,7 @@ It builds on the radiance lighting from *A Christmas Carol*. Read these first:
 - `C:\Users\Sean\Downloads\Christmas Carol\docs\lighting\README.md`: how it works, what it costs, and lessons learned.
 - The same folder's `ideas.md`, idea 3: the true multiply towards black, the VDP2 facts checked against the manual, and the palette-bank alternative.
 
-So far there are PC mock-ups and a Saturn test disc, no game. Each section ends with what to test; the spike order at the end says what's done.
+So far there are PC mock-ups and Saturn test discs, no game. Each section ends with what to test; the spike order at the end says what's done.
 
 ---
 
@@ -58,6 +58,8 @@ So far there are PC mock-ups and a Saturn test disc, no game. Each section ends 
 - 3 CC bits pick a register: 7 registers step evenly through one halving, and register 8 is set to about 2/32.
 - So every copy also has a near-black step, and the light fades out through about 3%, 1.5% and 0.8% instead of stopping.
 - Below that the quad isn't drawn, and the black back screen shows.
+
+**Spike 5 recommends replacing this with palettes alone (§6), at least wherever there's water.**
 
 **What this scheme costs the water (§6).** It uses the VDP2 colour calculation that the recommendation above wanted kept free. The two can share it, within limits (register facts from the VDP2 manual, ch. 9 and 12; still to be proved on hardware):
 - **Pixel layout: sprite type 0,** with 3 ratio bits and 11 colour bits. Mixing in RGB sprites (the gouraud hands) takes the top bit as the format flag, which leaves 1 usable priority bit: real or reflection.
@@ -276,6 +278,18 @@ The original plan is kept below for reference.
   - we find a per-line trick (line colour screen, or coefficient-table line colour). Start with "mostly dark".
 - **Ripples:** scroll or wobble the RBG0 map, or the reflection offsets per line.
 
+**What spike 5 found (Dec 2026, in Mednafen; `saturn/water`):**
+- **Darken with palettes alone (recommended).** Rock textures drop to 16 colours, and each material gets 31 darkened copies, each a seventh of a stop darker, ending near 5%. The colour calculation is then the water's alone: reflections keep every step, and nothing leaks through dim rock.
+  - 16 colours are 2-3 levels of 255 away from the 64, and the textures take half the memory.
+  - 512 colours a material, so three materials and the water fit colour memory.
+  - The weak spot is the darkest end, where 5 bits a channel leave few steps. The palettes round for hue, or dim rock turns green.
+- **The water can be lit.** Each 25 cm cell of the plane's map picks one of 16 brightnesses by its distance from the flame, so the arrow lights the water as it flies over. That was the open question above. 1,511 cells take about 2 ms of CPU, in logs.
+- **Ripples are palette cycling:** the texels hold a wave's phase, and turning 15 colours moves every crest. They don't bend the reflection, so the mirrored vertices sway instead, more the higher they are.
+- **Cells outside the room are transparent,** so there's nothing behind the walls to leak or to show.
+- **Dark quads now matter.** A pillar too dark to see still hides the lit wall behind it, so those are drawn plain black (flagged in the data). Walls with nothing behind them are still skipped.
+- **The flame's reflection is flat palette colours,** as RGB sprites can't go under the water.
+- **The plane has to change on the same frame as the VDP1's picture.** It's worked out with the draw list and sent a picture later (`SYNC_TEST` checks it).
+
 **Test:** on the Saturn, and on real hardware early, since priority and colour calculation are where emulators differ. One flooded room with a pillar standing in the water.
 
 ---
@@ -385,6 +399,18 @@ This leans towards horror: the moment of darkness after each shot is where the f
    - The bounce needs one channel, not three, as each quad has one brightness (`src/lighting/mono.c`): 58 sweeps/s for 17,664 links, about 1M links/s.
    - Not in it: shadows for the flying arrow (spike 6).
 5. **Water:** one flooded room with a pillar and a mirrored copy, on real hardware. Are the limits in §1 acceptable?
+   - **Status: built (`saturn/water`), and works in Mednafen; the real Saturn has to confirm it.** Priority and colour calculation are where emulators differ, so this one matters more than the last.
+   - **The limits don't have to be accepted: darken with palettes alone.** Sharing the colour calculation costs nearly all the reflections (4 mirrored quads left against 35, in the view from the ledge). Dropping the normal maps freed the colour memory to do without it: see §6.
+   - Worst frames, looking round from six places with the arrow held, palettes mode. CPU includes lighting the water:
+
+     | Detail | Quads | VDP1 draw | Master CPU |
+     |---|---|---|---|
+     | 0 | 193 | 13.3 ms | 16.2 ms |
+     | 1 | 221 | 12.3 ms | 17.5 ms |
+     | 2 | 285 | 12.5 ms | 20.8 ms |
+     | 3 | 642 | 14.4 ms | 32.7 ms |
+
+   - So detail 2 fits 30 fps (33 ms) with a third to spare, and detail 3 is right at the edge. The slave still only does the bounce.
 6. **One hand-made cave:** walking, shooting, live direct light, bounce, and grid shadows for the flying arrow, timed on the slave. **Decision point: is shooting your only light fun?**
 7. **Chunks:** three joined by portals, against a bake of all three together.
 8. **Then the game:** creatures, sound, arrows as a resource, random levels. Plan it after 6.
