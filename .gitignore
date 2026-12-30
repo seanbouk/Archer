@@ -17,3 +17,6 @@ saturn/*/cd/*.DAT
 
 # Raw PBR downloads (fetched by script; only the small generated versions are committed)
 assets/pbr/raw/
+
+# Written by saturn/build.sh: runs the last disc built
+/TEST.bat

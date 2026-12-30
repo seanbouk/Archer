@@ -10,7 +10,7 @@ It builds on the radiance lighting from *A Christmas Carol*. Read these first:
 - `C:\Users\Sean\Downloads\Christmas Carol\docs\lighting\README.md`: how it works, what it costs, and lessons learned.
 - The same folder's `ideas.md`, idea 3: the true multiply towards black, the VDP2 facts checked against the manual, and the palette-bank alternative.
 
-Nothing here is built yet. Each section ends with what to test.
+So far there are PC mock-ups and a Saturn test disc, no game. Each section ends with what to test; the spike order at the end says what's done.
 
 ---
 
@@ -63,7 +63,7 @@ Nothing here is built yet. Each section ends with what to test.
 - **Pixel layout: sprite type 0,** with 3 ratio bits and 11 colour bits. Mixing in RGB sprites (the gouraud hands) takes the top bit as the format flag, which leaves 1 usable priority bit: real or reflection.
 - **RGB sprites always use priority register 0 and ratio register 0.** So register 0 is the full-brightness step, and priority 0 is the real cave.
 - **The water must be nearly black.** Dimmed rock in front of it blends towards the water's own colour, not towards black.
-- **Reflections get the palette copies only.** Under the water the top layer's ratio applies, so their register steps are lost. Spare CRAM could give them about 8 copies instead of 4, unless §2 needs it.
+- **Reflections get the palette copies only.** Under the water the top layer's ratio applies, so their register steps are lost. Spare CRAM could give them about 8 copies instead of 4 (§2 no longer needs it).
 
 **Decision (Dec 2026): no vignette.** Tried in the simulator: the smooth rings show hard edges, and they lose the register step beneath them, so they only worked with stippling. Dithering on the Saturn is off the table, given its history against the PlayStation. The notes below are kept for reference.
 
@@ -97,6 +97,14 @@ What it can do:
 ---
 
 ## 2. Fake normal maps: one texture per light angle
+
+**Dropped (spike 2, Dec 2026). Each material gets one plain texture.** The user's verdict: at this texel resolution everything is crushed.
+- **What was tried** (`tools/normals`): a real plane shaped from the normal map, rendered in Blender from 41 angles with the held light, each view squared back up to a texture. On a spinning asteroid, each quad picks the view nearest its angle to you.
+- **The method worked; the result didn't show.** Every pick was right to within 3°. But with the light by your eye, the views from square-on to 45° differ by only 2-4 levels of 255. The one change you could see was 60° to 75°, which jumped by 42.
+- **The cost was high:** 41 views at 16 colours is 82 KB of VRAM a material, against 2-4 KB for one plain texture.
+- **What that frees:** most of VDP1's texture memory, for more materials and variety, and CRAM for the water's reflections (§1).
+
+The original plan is kept below for reference.
 
 **The idea.**
 1. Take good stone and ground PBR sets (albedo, normal, roughness, AO, height).
@@ -274,6 +282,8 @@ What it can do:
 
 ## 7. Glints on wet walls
 
+**Parked.** It was planned on top of §2's versions, which are dropped. It could still work alone (one glint mask per material, moved by the view angle), but nothing depends on it.
+
 **The idea.** Pick out the shiniest, highest spots from each texture (low roughness, high on the height map). Show them as white dots on the nearest wall quads, only where the flame's light would reflect back into your eye.
 
 **Why it's cheap while the arrow is held.**
@@ -355,9 +365,11 @@ This leans towards horror: the moment of darkness after each shot is where the f
 ## Spike order
 
 1. **PC darkening mock-up: done** (`tools/sim`). It settled §1.
-2. **Faux normal maps (PC):** §2, on one wall and then the tunnel. Add glints (§7) if it works. It comes before the Saturn rendering because the winner decides the texture format and how VRAM and CRAM are shared out.
-3. **Toolchain:** bring over the build, the bench and `lighting.c` from Christmas Carol. Done when a test disc boots in Mednafen and on the real Saturn. It doesn't depend on 2, so they can run side by side.
-4. **Darkening on the Saturn:** the simulator's tunnel with the texture method from 2, plus one RGB gouraud quad standing in for the hands. Done when it matches the simulator on hardware and we know how many quads fit at 30 fps. VDP1 fill rate is the biggest risk in the project, so build no cave content before this.
+2. **Faux normal maps (PC): done, and dropped** (`tools/normals`). Plain textures; see §2.
+3. **Toolchain: works in Mednafen; not yet run on the real Saturn** (`saturn/boot`). The build, the bench and `lighting.c` came over from Christmas Carol. The disc also checks the two things spike 4 stands on:
+   - `lighting.c` on the slave gives exactly the numbers the PC predicts, at 83 sweeps/s for 8,192 links (0.68M links/s, with the slave doing nothing else).
+   - The darkening from §1: all 32 levels come out within about 3% of the prediction, and an RGB gouraud strip in the same picture keeps its full brightness.
+4. **Darkening on the Saturn:** the simulator's tunnel with plain textures, plus one RGB gouraud quad standing in for the hands. Done when it matches the simulator on hardware and we know how many quads fit at 30 fps. VDP1 fill rate is the biggest risk in the project, so build no cave content before this.
 5. **Water:** one flooded room with a pillar and a mirrored copy, on real hardware. Are the limits in §1 acceptable?
 6. **One hand-made cave:** walking, shooting, live direct light, bounce, and grid shadows for the flying arrow, timed on the slave. **Decision point: is shooting your only light fun?**
 7. **Chunks:** three joined by portals, against a bake of all three together.
