@@ -370,6 +370,20 @@ This leans towards horror: the moment of darkness after each shot is where the f
    - `lighting.c` on the slave gives exactly the numbers the PC predicts, at 83 sweeps/s for 8,192 links (0.68M links/s, with the slave doing nothing else).
    - The darkening from §1: all 32 levels come out within about 3% of the prediction, and an RGB gouraud strip in the same picture keeps its full brightness.
 4. **Darkening on the Saturn:** the simulator's tunnel with plain textures, plus one RGB gouraud quad standing in for the hands. Done when it matches the simulator on hardware and we know how many quads fit at 30 fps. VDP1 fill rate is the biggest risk in the project, so build no cave content before this.
+   - **Status: built (`saturn/tunnel`), and passes in Mednafen; the real Saturn has to confirm the timings.** It matches the simulator: 98-99% correlation block by block, 6-8% darker overall.
+   - Worst frames over the whole tunnel looking three ways, held arrow, bounce running on the slave:
+
+     | Detail | Quads | VDP1 draw | Master CPU |
+     |---|---|---|---|
+     | 0: a quad a metre | 182 | 9.5 ms | 11.1 ms |
+     | 1 | 249 | 9.0 ms | 12.5 ms |
+     | 2: split in 4 within 5 m, in 16 within 2 m | 336 | 9.9 ms | 16.9 ms |
+     | 3: twice those distances | 792 | 12.8 ms | 27.6 ms |
+
+   - 30 fps is 33 ms, and the two run side by side, so all four fit. **The CPU is the limit, not the VDP1:** about 20 us for each extra quad, against about 5 us to draw it. The slave could build half the list, as in Christmas Carol.
+   - Darkness culling works: with the light held, about half the quads facing the view are too dark to draw.
+   - The bounce needs one channel, not three, as each quad has one brightness (`src/lighting/mono.c`): 58 sweeps/s for 17,664 links, about 1M links/s.
+   - Not in it: shadows for the flying arrow (spike 6).
 5. **Water:** one flooded room with a pillar and a mirrored copy, on real hardware. Are the limits in §1 acceptable?
 6. **One hand-made cave:** walking, shooting, live direct light, bounce, and grid shadows for the flying arrow, timed on the slave. **Decision point: is shooting your only light fun?**
 7. **Chunks:** three joined by portals, against a bake of all three together.

@@ -19,6 +19,17 @@ There's no game yet, only spikes. Start with [docs/design.md](docs/design.md): t
 
 `saturn/bench.sh <program> <tag> [-D...]` builds a test copy, boots it headless and saves `build/bench/<tag>.png`. Several can run at once.
 
+## The tunnel on the Saturn
+
+`saturn/tunnel` is spike 4: the darkening simulator's tunnel in 3D on the Saturn, to see how many quads fit.
+
+    python tools/tunnel/make_data.py private/sim/textures.json saturn/tunnel/gen
+    wsl -d Ubuntu-24.04 -- bash saturn/build.sh tunnel
+
+- **Pad:** up and down walk, left and right turn, A or C shoot, B changes how finely near quads are split (0-3), START hides the text.
+- **Y runs the survey:** about 25 seconds stepping through the whole tunnel, then a table of average and worst times.
+- Test build flags are listed at the top of `main.c`.
+
 ## The darkening simulator
 
 `tools/sim` is a PC mock-up of the lighting at 320×224: a cave tunnel lit by the arrow, comparing ways of darkening quads towards black. It settled the scheme in `docs/design.md` §1.
