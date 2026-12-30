@@ -288,6 +288,7 @@ The original plan is kept below for reference.
 - **Cells outside the room are transparent,** so there's nothing behind the walls to leak or to show.
 - **Dark quads now matter.** A pillar too dark to see still hides the lit wall behind it, so those are drawn plain black (flagged in the data). Walls with nothing behind them are still skipped.
 - **The flame's reflection is flat palette colours,** as RGB sprites can't go under the water.
+- **The VDP1 doesn't clear the bottom of the screen in time.** With libyaul's variable sync, the clear runs in vertical blank only and stops at line 198 of 224, so old quads flicker wherever nothing new covers them. The first command in the list now paints lines 160-223 clear (`WIPE_TEST` shows it, with and without `NO_WIPE`). Christmas Carol uses the same sync mode.
 - **The plane has to change on the same frame as the VDP1's picture.** It's worked out with the draw list and sent a picture later (`SYNC_TEST` checks it).
 
 **Test:** on the Saturn, and on real hardware early, since priority and colour calculation are where emulators differ. One flooded room with a pillar standing in the water.

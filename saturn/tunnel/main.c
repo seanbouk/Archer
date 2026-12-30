@@ -30,7 +30,12 @@
 
 #define NBUCKETS 384            /* 12.5 cm of depth each */
 #define MAX_CMDS 2000
+#ifdef NO_WIPE
 #define FIRST 2                 /* after the clip and the origin */
+#else
+#define FIRST 3                 /* after the clip, the origin and the wipe */
+#endif
+#define WIPE_Y 160              /* the VDP1 clears itself in vertical blank only, and runs out of time at line 198 (180 by the book) */
 #define NO_CMD 0xFFFF
 
 #ifndef DETAIL
@@ -392,7 +397,17 @@ _video_init(void)
     vdp1_cmdt_vtx_system_clip_coord_set(&_cmdts[0], clip);
     vdp1_cmdt_local_coord_set(&_cmdts[1]);
     vdp1_cmdt_vtx_local_coord_set(&_cmdts[1], local);
-    vdp1_cmdt_link_type_set(&_cmdts[1], VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
+#ifndef NO_WIPE
+    /* so the lines it misses are painted clear first, or old quads stay wherever nothing covers them */
+    static const int16_vec2_t wipe[4] = {
+        INT16_VEC2_INITIALIZER(0, WIPE_Y), INT16_VEC2_INITIALIZER(319, WIPE_Y), INT16_VEC2_INITIALIZER(319, 223), INT16_VEC2_INITIALIZER(0, 223)
+    };
+    static const vdp1_cmdt_draw_mode_t clear = { .trans_pixel_disable = 1, .end_code_disable = 1 };
+    vdp1_cmdt_polygon_set(&_cmdts[2]);
+    vdp1_cmdt_draw_mode_set(&_cmdts[2], clear);
+    vdp1_cmdt_vtx_set(&_cmdts[2], wipe);                /* colour 0: the VDP2 sees no sprite there */
+#endif
+    vdp1_cmdt_link_type_set(&_cmdts[FIRST - 1], VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
 
     /* the words every rock quad shares: every index is a colour (no transparent 0, no end codes) */
     static const vdp1_cmdt_draw_mode_t mode = {

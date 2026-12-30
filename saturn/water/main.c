@@ -16,7 +16,7 @@
  * Z detail, START hides the text, Y surveys (looks round from six places at all four details).
  * Test builds: VIEW=0..5 (stand still in a survey place), HOLD_YAW, HOLD_PITCH (4096ths), DETAIL=0..3,
  * PALETTES=0/1, WATER=0/1, AUTO_SHOOT, AUTO_TURN, NO_HUD, SURVEY,
- * SYNC_TEST.
+ * SYNC_TEST, WIPE_TEST, NO_WIPE.
  */
 #include <yaul.h>
 #include <string.h>
@@ -41,7 +41,12 @@
 
 #define NBUCKETS 384            /* 12.5 cm of depth each; one set for the reflection, one for the room */
 #define MAX_CMDS 2000
+#ifdef NO_WIPE
 #define FIRST 2                 /* after the clip and the origin */
+#else
+#define FIRST 3                 /* after the clip, the origin and the wipe */
+#endif
+#define WIPE_Y 160              /* the VDP1 clears itself in vertical blank only, and runs out of time at line 198 (180 by the book) */
 #define NO_CMD 0xFFFF
 #define UNDER 0x4000            /* colour word: sprite priority 1, below the water */
 
@@ -636,7 +641,17 @@ _video_init(void)
     vdp1_cmdt_vtx_system_clip_coord_set(&_cmdts[0], clip);
     vdp1_cmdt_local_coord_set(&_cmdts[1]);
     vdp1_cmdt_vtx_local_coord_set(&_cmdts[1], local);
-    vdp1_cmdt_link_type_set(&_cmdts[1], VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
+#ifndef NO_WIPE
+    /* so the lines it misses are painted clear first, or old quads stay wherever nothing covers them */
+    static const int16_vec2_t wipe[4] = {
+        INT16_VEC2_INITIALIZER(0, WIPE_Y), INT16_VEC2_INITIALIZER(319, WIPE_Y), INT16_VEC2_INITIALIZER(319, 223), INT16_VEC2_INITIALIZER(0, 223)
+    };
+    static const vdp1_cmdt_draw_mode_t clear = { .trans_pixel_disable = 1, .end_code_disable = 1 };
+    vdp1_cmdt_polygon_set(&_cmdts[2]);
+    vdp1_cmdt_draw_mode_set(&_cmdts[2], clear);
+    vdp1_cmdt_vtx_set(&_cmdts[2], wipe);                /* colour 0: the VDP2 sees no sprite there */
+#endif
+    vdp1_cmdt_link_type_set(&_cmdts[FIRST - 1], VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
 }
 
 /* the words every rock quad shares: every index is a colour (no transparent 0, no end codes) */
@@ -857,6 +872,14 @@ main(void)
         _build(0);
         _flames();
         quads = _ncmd - FIRST;
+#ifdef WIPE_TEST        /* half a second full, then half with nothing but the hand: what's left of the first wasn't cleared */
+        for (uint32_t i = 0; i < NBUCKETS; i++) _head[0][i] = _head[1][i] = NO_CMD;
+        _ncmd = FIRST;
+        if (_vblanks & 32) {
+            const vert_t w[4] = { { .z = 1024, .sx = 0, .sy = 0 }, { .z = 1024, .sx = 319, .sy = 0 }, { .z = 1024, .sx = 319, .sy = 223 }, { .z = 1024, .sx = 0, .sy = 223 } };
+            _emit(&w[0], &w[1], &w[2], &w[3], 0, 0, CRAM_FLAT + 2);
+        }
+#endif
         _finish();
         _plane_build();
         const uint16_t f2 = cpu_frt_count_get();
