@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Archer: faux normal maps</title>
+<style>
+body{background:#141210;color:#e8dfd2;font:15px/1.45 system-ui,sans-serif;margin:20px auto;max-width:1340px;padding:0 16px}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:18px;margin:28px 0 6px}p{margin:4px 0;color:#b9ad9c}
+.views{display:grid;grid-template-columns:1fr 1fr;gap:16px}.view canvas.v{width:100%;image-rendering:pixelated;background:#000;display:block}
+.view canvas.a{image-rendering:pixelated;margin-top:6px;max-width:100%;display:block}
+.bar{display:flex;flex-wrap:wrap;gap:10px 20px;align-items:center;margin:12px 0;padding:10px 12px;background:#1f1b17;border-radius:6px}
+label{display:inline-flex;gap:6px;align-items:center}select,button{background:#2c2620;color:inherit;border:1px solid #514538;border-radius:4px;padding:4px 8px;font:inherit}
+.stat{font-variant-numeric:tabular-nums;min-height:3em}b{color:#ffb066}table{border-collapse:collapse}td,th{padding:4px 14px 4px 0;text-align:left;border-bottom:1px solid #332c25}
+.bad{color:#ff7a6b}.step{margin:18px 0}.step img{max-width:100%;display:block;margin-top:6px}
+</style></head><body>
+<h1>Faux normal maps: spinning test</h1>
+<p>320×224, textures drawn the VDP1's way. "Views" are the Blender renders, squared up: each quad picks the one nearest to where you're standing, then gets its own flat brightness for the light's angle.</p>
+<div class="bar">
+ <label>Shape <select id="shape"><option value="asteroid">Asteroid</option><option value="cylinder">Cylinder</option><option value="cube">Cube</option></select></label>
+ <label>Rock <select id="mat"></select></label>
+ <label>Spin <input type="range" id="spin" min="0" max="120" value="30"><span id="spinv"></span></label>
+ <label><input type="checkbox" id="tumble"> Tumble</label>
+ <button id="pause">Pause</button><button id="stepb">Step 1 frame</button>
+</div>
+<div class="bar">
+ <label>Light for the views <select id="vlight"><option value="held">Arrow held to the right</option><option value="eye">Exactly at your eye</option></select></label>
+ <label title="A quad keeps its texture until another fits better by this much">Stickiness <input type="range" id="hyst" min="0" max="15" value="3"><span id="hystv"></span></label>
+ <label><input type="checkbox" id="dim" checked> Dim each quad by its angle</label>
+ <label><input type="checkbox" id="flash"> Outline quads as they switch</label>
+ <label><input type="checkbox" id="marks"> Debug marks: O = facing you, one chevron per 15°, pointing towards you</label>
+ <label><input type="checkbox" id="ids"> Colour by texture in use</label>
+</div>
+<div class="bar"><span>Old methods only:</span>
+ <label>Light sideways <input type="range" id="laz" min="-85" max="85" value="40"><span id="lazv"></span></label>
+ <label>Light height <input type="range" id="lel" min="-85" max="85" value="20"><span id="lelv"></span></label>
+ <label><input type="checkbox" id="sway"> Sway it</label>
+ <label>Palettes available <input type="range" id="npal" min="1" max="32" value="16"><span id="npalv"></span></label>
+</div>
+<div class="views" id="views"></div>
+<h2>Memory</h2>
+<p>Sizes are measured from the files the pipeline writes. Pick how many rock materials one level uses:</p>
+<div class="bar"><label>Materials <input type="range" id="nm" min="1" max="8" value="3"><span id="nmv"></span></label>
+<label>Darkness copies of each palette <input type="range" id="nd" min="1" max="8" value="4"><span id="ndv"></span></label></div>
+<div id="ram"></div>
+<p>VDP1 VRAM is 512 KB. This takes off 64 KB for command tables (an assumption: two lists of 1,024 commands). What's left also has to hold the hands, bow, creatures and flame. CRAM is 2,048 colours in 15-bit mode, shared with the water, HUD and flame.</p>
+<h2>The pipeline, step by step</h2><p>The pictures are for the rock chosen above. Knobs are in <code>RECIPE</code> at the top of <code>tools/normals/pipeline.py</code>.</p>
+<div id="steps"></div>
+<script src="data.js"></script><script src="views.js"></script>
+<script>
+'use strict';
+const $ = i => document.getElementById(i), W = 320, H = 224, query = new URLSearchParams(location.search);
+const bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]], dot = (a, b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const norm = a => { const l = Math.hypot(...a) || 1; return [a[0]/l, a[1]/l, a[2]/l]; };
+const five = v => { const q = Math.max(0, Math.min(31, Math.round(v * 31))); return q << 3 | q >> 2; };
+const rgb = (r, g, b) => (0xff000000 | b << 16 | g << 8 | r) >>> 0;
+const hue = i => { const h = i * 137.5 % 360, l = i % 2 ? .62 : .42, k = n => (n + h / 30) % 12, a = .8 * Math.min(l, 1 - l), f = n => Math.round(255 * (l - a * Math.max(-1, Math.min(k(n) - 3, 9 - k(n), 1)))); return rgb(f(0), f(8), f(4)); };
+for (const m of DATA) { const v = VIEWS[m.name]; m.sets = {...v.sets, ...m.sets}; m.ram = [...v.ram, ...m.ram]; m.steps = [...v.steps, ...m.steps]; }
+const unpack = s => { s.tex = bytes(s.idx); s.lut = new Uint32Array(s.colours); for (let i = 0; i < s.colours; i++) s.lut[i] = rgb(five(s.pal[i*3]/255), five(s.pal[i*3+1]/255), five(s.pal[i*3+2]/255)); };
+const enc = x => x <= .0031308 ? x*12.92 : 1.055*x**(1/2.4) - .055;   // light to screen value: the level the Saturn would use
+for (const m of DATA) for (const s of Object.values(m.sets)) {
+  if (s.kind === 'views') { for (const l of [...Object.values(s.lights), s.debug]) unpack(Object.assign(l, {dirs: s.dirs, size: s.size, colours: l.pal.length / 3})); continue; }
+  if (s.kind === 'pixel') { s.n = new Int8Array(bytes(s.nrm).buffer); s.a = bytes(s.alb); continue; }
+  if (s.kind === 'versions') unpack(s); else s.tex = bytes(s.idx);
+}
+// ---- shapes: quads as [top-left, top-right, bottom-right, bottom-left] seen from outside; y up, z towards you ----
+function shapes() {
+  const out = {};
+  const grid = (n, f) => { const q = []; for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) q.push([f(i/n, j/n), f((i+1)/n, j/n), f((i+1)/n, (j+1)/n), f(i/n, (j+1)/n)]); return q; };
+  const faces = [[[0,0,1],[1,0,0],[0,1,0]], [[1,0,0],[0,0,-1],[0,1,0]], [[0,0,-1],[-1,0,0],[0,1,0]], [[-1,0,0],[0,0,1],[0,1,0]], [[0,1,0],[1,0,0],[0,0,-1]], [[0,-1,0],[1,0,0],[0,0,1]]];
+  const cubePt = ([n, r, u], a, b) => [0,1,2].map(k => n[k] + r[k]*(2*a-1) + u[k]*(1-2*b));
+  out.cube = faces.flatMap(f => grid(2, (a, b) => cubePt(f, a, b).map(v => v * .78)));
+  const ring = (i, y) => { const t = i / 16 * 2 * Math.PI; return [Math.sin(t) * .95, y, Math.cos(t) * .95]; };
+  out.cylinder = [];
+  for (let j = 0; j < 5; j++) for (let i = 0; i < 16; i++) { const y0 = .95 - j*.38, y1 = y0 - .38; out.cylinder.push([ring(i, y0), ring(i+1, y0), ring(i+1, y1), ring(i, y1)]); }
+  const bump = p => 1 + .16*Math.sin(2.3*p[0]+1.1*p[1]+.5) + .13*Math.sin(3.1*p[1]-2*p[2]+2) + .09*Math.sin(4.7*p[2]+3.3*p[0]) - .22*Math.exp(-6*((p[0]-.6)**2+(p[1]-.4)**2+(p[2]-.65)**2));
+  out.asteroid = faces.flatMap(f => grid(4, (a, b) => { const c = cubePt(f, .5+.5*Math.tan((a-.5)*Math.PI/2), .5+.5*Math.tan((b-.5)*Math.PI/2)), p = norm(c), r = .95 * bump(p); return [p[0]*r*1.15, p[1]*r*.9, p[2]*r]; }));
+  return out;
+}
+const SHAPES = shapes();
+// ---- drawing: like the VDP1, walk down the left and right edges and draw textured lines between them ----
+function drawQuad(px, p, tex, off, size, lut) {
+  const [A, B, C, D] = p, len = (a, b) => Math.max(Math.abs(a[0]-b[0]), Math.abs(a[1]-b[1]));
+  const n = Math.ceil(Math.max(len(A, D), len(B, C)) * 1.5) + 1;
+  for (let i = 0; i < n; i++) {
+    const t = (i + .5) / n, lx = A[0]+(D[0]-A[0])*t, ly = A[1]+(D[1]-A[1])*t, rx = B[0]+(C[0]-B[0])*t, ry = B[1]+(C[1]-B[1])*t;
+    const m = Math.ceil(Math.max(Math.abs(rx-lx), Math.abs(ry-ly)) * 1.5) + 1, row = off + (t * size | 0) * size;
+    for (let k = 0; k < m; k++) {
+      const s = (k + .5) / m, x = lx + (rx-lx)*s | 0, y = ly + (ry-ly)*s | 0;
+      if (x >= 0 && x < W && y >= 0 && y < H) px[y*W + x] = lut[tex[row + (s * size | 0)]];
+    }
+  }
+}
+const lineTo = (px, a, b, c) => { const n = Math.ceil(Math.max(Math.abs(a[0]-b[0]), Math.abs(a[1]-b[1]))) + 1; for (let i = 0; i <= n; i++) { const x = a[0]+(b[0]-a[0])*i/n | 0, y = a[1]+(b[1]-a[1])*i/n | 0; if (x >= 0 && x < W && y >= 0 && y < H) px[y*W+x] = c; } };
+const IDENT = Uint32Array.from({length: 4096}, (_, i) => i), solid = new Uint32Array(4096), ZERO = new Uint8Array(4096);
+const tint = (lut, k) => { if (k >= 1) return lut; const o = new Uint32Array(lut.length); for (let i = 0; i < o.length; i++) { const c = lut[i]; o[i] = rgb((c & 255)*k | 0, (c >> 8 & 255)*k | 0, (c >> 16 & 255)*k | 0); } return o; };
+
+// the Saturn would do this per palette per frame: 16 dot products, then 64 colours
+function makePalette(s, m, L) {
+  const k = new Float64Array(64), nn = s.normals.map(n => Math.max(0, dot(n, L))); let sum = 0, tot = 0;
+  for (let i = 0; i < 64; i++) { sum += nn[s.entN[i]] * s.count[i]; tot += s.count[i]; }
+  const mean = sum / tot + 1e-6; let lum = 0;
+  for (let i = 0; i < 64; i++) { k[i] = nn[s.entN[i]] / mean * (1 - m.ambient) + m.ambient; const c = s.cols[s.entS[i]]; lum += (c[0]*.299 + c[1]*.587 + c[2]*.114) * k[i] * s.count[i]; }
+  const g = m.mean / (lum / tot), lut = new Uint32Array(64);
+  for (let i = 0; i < 64; i++) { const c = s.cols[s.entS[i]]; lut[i] = rgb(five(c[0]*k[i]*g), five(c[1]*k[i]*g), five(c[2]*k[i]*g)); }
+  return lut;
+}
+function pixelLit(s, m, L) {
+  const lit = new Float32Array(4096), out = new Uint32Array(4096); let sum = 0, lum = 0;
+  for (let i = 0; i < 4096; i++) sum += lit[i] = Math.max(0, (s.n[i*3]*L[0] + s.n[i*3+1]*L[1] + s.n[i*3+2]*L[2]) / 127);
+  const mean = sum / 4096 + 1e-6;
+  for (let i = 0; i < 4096; i++) { lit[i] = lit[i] / mean * (1 - m.ambient) + m.ambient; lum += lit[i] * (s.a[i*3]*.299 + s.a[i*3+1]*.587 + s.a[i*3+2]*.114); }
+  const g = m.mean * 255 / (lum / 4096);
+  for (let i = 0; i < 4096; i++) out[i] = rgb(Math.min(255, s.a[i*3]*lit[i]*g) | 0, Math.min(255, s.a[i*3+1]*lit[i]*g) | 0, Math.min(255, s.a[i*3+2]*lit[i]*g) | 0);
+  return out;
+}
+
+const stored = s => $('marks').checked ? s.debug : s.lights[$('vlight').value];
+class View {
+  constructor(i) {
+    this.el = document.createElement('div'); this.el.className = 'view';
+    this.el.innerHTML = '<label>Method <select></select></label><canvas class="v" width="320" height="224"></canvas><div class="stat"></div><canvas class="a"></canvas>';
+    $('views').append(this.el); this.sel = this.el.querySelector('select');
+    for (const k of Object.keys(DATA[0].sets)) this.sel.add(new Option({'palette': 'Palette normal map', 'per-pixel': 'Target: per pixel (not possible on the Saturn)', 'first try': 'First try (the bad one)'}[k] || (k.includes('views') ? k : 'Old: ' + k), k));
+    this.sel.value = query.get(i ? 'b' : 'a') || (i ? '17 views, 16 colours' : '41 views, 64 colours');
+    this.ctx = this.el.querySelector('.v').getContext('2d'); this.img = this.ctx.createImageData(W, H); this.px = new Uint32Array(this.img.data.buffer);
+    this.stat = this.el.querySelector('.stat'); this.atlas = this.el.querySelector('.a'); this.reset();
+    this.sel.onchange = () => { this.reset(); this.drawAtlas(); if (paused) frame(0); };
+  }
+  reset() { this.cur = []; this.hot = []; this.cent = null; this.sw = []; }
+  draw(quads, m, dt) {
+    const S0 = m.sets[this.sel.value], views = S0.kind === 'views', s = views ? {...stored(S0), kind: 'versions'} : S0, px = this.px; px.fill(0xff000000); let used = new Set(), worst = 0, switched = 0, luts = null;
+    if (s.kind === 'versions') {
+      const keep = +$('hyst').value * Math.PI / 180;
+      for (const q of quads) {
+        let best = 0, bd = -2; s.dirs.forEach((d, i) => { const v = dot(d, views ? q.V : q.L); if (v > bd) { bd = v; best = i; } });
+        const c = this.cur[q.i], ang = v => Math.acos(Math.min(1, v));
+        // off-screen quads forget what they had, so coming into view isn't counted as a switch
+        q.pick = c === undefined || ang(dot(s.dirs[c], views ? q.V : q.L)) - ang(bd) > keep ? best : c;
+        if (c !== undefined && c !== q.pick) { this.hot[q.i] = .2; switched++; }
+        used.add(q.pick);
+      }
+    } else if (s.kind === 'palette') {
+      const n = Math.min(+$('npal').value, quads.length); let C = this.cent;
+      if (!C || C.length !== n) { C = [quads[0].L]; while (C.length < n) { let far = quads[0], fd = 2; for (const q of quads) { const d = Math.max(...C.map(c => dot(c, q.L))); if (d < fd) { fd = d; far = q; } } C.push(far.L); } }
+      for (let it = 0; it < 2; it++) {
+        const sum = C.map(() => [0, 0, 0]), cnt = C.map(() => 0); let far = null, fd = 2;
+        for (const q of quads) { let b = 0, bd = -2; C.forEach((c, i) => { const v = dot(c, q.L); if (v > bd) { bd = v; b = i; } }); q.pick = b; cnt[b]++; for (let k = 0; k < 3; k++) sum[b][k] += q.L[k]; if (bd < fd) { fd = bd; far = q; } }
+        C = C.map((c, i) => cnt[i] ? norm(sum[i]) : far.L);   // a palette nobody uses goes to the worst-served quad
+      }
+      for (const q of quads) { let b = 0, bd = -2; C.forEach((c, i) => { const v = dot(c, q.L); if (v > bd) { bd = v; b = i; } }); q.pick = b; used.add(b); worst = Math.max(worst, Math.acos(Math.min(1, bd))); if (this.cur[q.i] !== undefined && this.cur[q.i] !== b) { this.hot[q.i] = .2; switched++; } }
+      this.cent = C; luts = C.map(c => makePalette(s, m, c));
+    }
+    this.cur = []; for (const q of quads) this.cur[q.i] = q.pick;
+    for (const q of quads) {
+      const k = !$('dim').checked ? 1 : enc(views ? Math.max(S0.cap, q.arrow) : Math.max(.02, q.face));
+      if ($('ids').checked && s.kind !== 'pixel') { solid.fill(hue(q.pick)); drawQuad(px, q.p, ZERO, 0, 64, solid); }
+      else if (s.kind === 'versions') drawQuad(px, q.p, s.tex, q.pick * s.size * s.size, s.size, tint(s.lut, k));
+      else if (s.kind === 'palette') drawQuad(px, q.p, s.tex, 0, 64, tint(luts[q.pick], k));
+      else drawQuad(px, q.p, IDENT, 0, 64, tint(pixelLit(s, m, q.L), k));
+      if ($('flash').checked && this.hot[q.i] > 0) for (let e = 0; e < 4; e++) lineTo(px, q.p[e], q.p[(e+1) % 4], 0xffffff40);
+    }
+    for (const i in this.hot) this.hot[i] -= dt;
+    if (dt) { this.sw.push([now, switched]); while (this.sw[0][0] < now - 2) this.sw.shift(); }
+    const rate = this.sw.reduce((a, b) => a + b[1], 0) / 2, r = m.ram.find(r => r.set === this.sel.value);
+    this.ctx.putImageData(this.img, 0, 0);
+    this.stat.innerHTML = s.kind === 'pixel' ? `<b>${quads.length}</b> quads in view. No shadows cast, only AO.` :
+      `<b>${(r.vram/1024).toFixed(0)} KB</b> VRAM, <b>${s.kind === 'palette' ? used.size * 64 : r.cram}</b> CRAM colours for this rock. <b>${quads.length}</b> quads in view using <b>${used.size}</b> ${s.kind === 'palette' ? `palettes; the worst fit is <b>${(worst*180/Math.PI).toFixed(0)}°</b> out` : 'textures'}. <b>${rate.toFixed(1)}</b> switches a second.`;
+    this.mark(used, s);
+  }
+  drawAtlas() {
+    const S0 = DATA[+$('mat').value].sets[this.sel.value], s = S0.kind === 'views' ? {...stored(S0), kind: 'versions'} : S0, a = this.atlas; if (s.kind !== 'versions') { a.hidden = true; return; }
+    a.hidden = false; const n = s.dirs.length, c = 17, z = 36; a.width = c * z; a.height = Math.ceil(n / c) * z; this.tiles = [];
+    for (let i = 0; i < n; i++) { const t = document.createElement('canvas'); t.width = t.height = s.size; const x = t.getContext('2d'), d = x.createImageData(s.size, s.size), p = new Uint32Array(d.data.buffer); for (let k = 0; k < p.length; k++) p[k] = s.lut[s.tex[i*s.size*s.size + k]]; x.putImageData(d, 0, 0); this.tiles.push(t); }
+  }
+  mark(used, s) {
+    if (s.kind !== 'versions') return; const x = this.atlas.getContext('2d'); x.clearRect(0, 0, 9999, 9999);
+    this.tiles.forEach((t, i) => { const X = i % 17 * 36, Y = (i / 17 | 0) * 36; x.globalAlpha = used.has(i) ? 1 : .25; x.drawImage(t, X + 2, Y + 2, 32, 32); x.globalAlpha = 1; if (used.has(i)) { x.strokeStyle = '#ffb066'; x.lineWidth = 2; x.strokeRect(X + 1, Y + 1, 34, 34); } });
+  }
+}
+let now = 0, angle = +(query.get('t') || 0) * 30 * Math.PI / 180, paused = false;
+DATA.forEach((m, i) => $('mat').add(new Option(m.name, i)));
+for (const k of ['shape', 'mat', 'vlight', 'laz', 'lel', 'npal', 'hyst', 'spin']) if (query.get(k)) $(k).value = query.get(k);
+for (const k of ['ids', 'marks', 'tumble', 'sway']) if (query.get(k)) $(k).checked = true;
+const views = [new View(0), new View(1)];
+function frame(dt) {
+  now += dt; angle += dt * +$('spin').value * Math.PI / 180;
+  const c = Math.cos(angle), s = Math.sin(angle), tilt = $('tumble').checked ? angle * .61 : .25, ct = Math.cos(tilt), st = Math.sin(tilt);
+  const rot = p => { const x = p[0]*c + p[2]*s, z = p[2]*c - p[0]*s; return [x, p[1]*ct - z*st, p[1]*st + z*ct]; };
+  const sway = $('sway').checked, az = (+$('laz').value + (sway ? 12*Math.sin(now*3) : 0)) * Math.PI/180, el = (+$('lel').value + (sway ? 6*Math.sin(now*6) : 0)) * Math.PI/180;
+  const light = [Math.sin(az)*Math.cos(el)*3.2, Math.sin(el)*3.2, Math.cos(az)*Math.cos(el)*3.2], eye = [0, 0, 3.6], arrow = $('vlight').value === 'eye' ? eye : [.35, -.25, 3.1], quads = [];
+  SHAPES[$('shape').value].forEach((q, i) => {
+    const v = q.map(rot), cen = [0,1,2].map(k => (v[0][k]+v[1][k]+v[2][k]+v[3][k])/4);
+    const n = norm(cross(sub(v[2], v[0]), sub(v[1], v[3])));
+    if (dot(n, sub(eye, cen)) <= 0) return;
+    const p = v.map(a => { const w = 330 / (eye[2] - a[2]); return [160 + a[0]*w, 112 - a[1]*w]; });
+    let t = [0,1,2].map(k => v[1][k]-v[0][k]+v[2][k]-v[3][k]); const d = dot(t, n); t = norm(t.map((x, k) => x - n[k]*d));
+    const u = cross(n, t), l = norm(sub(light, cen)), face = dot(l, n), e = norm(sub(eye, cen));
+    quads.push({i, p, z: cen[2], face, arrow: dot(norm(sub(arrow, cen)), n), V: [dot(e, t), dot(e, u), dot(e, n)], L: norm([dot(l, t), dot(l, u), Math.max(.08, face)])});
+  });
+  quads.sort((a, b) => a.z - b.z); for (const v of views) v.draw(quads, DATA[+$('mat').value], dt);
+}
+function memory() {
+  const nm = +$('nm').value, nd = +$('nd').value, np = +$('npal').value; $('nmv').textContent = nm; $('ndv').textContent = nd;
+  $('ram').innerHTML = '<table><tr><th>Method</th><th>VRAM</th><th>VRAM left of 448 KB</th><th>CRAM colours</th><th>CRAM left of 2,048</th><th>Most materials that fit</th></tr>' + DATA[0].ram.map(r => {
+    const pal = r.set === 'palette', v = r.vram/1024*nm, c = pal ? np*64 : r.cram*nd*nm, most = pal ? 448/(r.vram/1024) : Math.min(448/(r.vram/1024), 2048/(r.cram*nd)), f = x => `<td class="${x < 0 ? 'bad' : ''}">${x < 0 ? "doesn't fit" : Math.round(x)}</td>`;
+    return `<tr><td>${r.set}</td><td>${v.toFixed(0)} KB</td>${f(448-v)}<td>${c}${pal ? ` (${np} palettes for every rock, direction and darkness)` : ''}</td>${f(2048-c)}<td>${Math.floor(most)}</td></tr>`; }).join('') + '</table>';
+}
+function labels() { for (const [k, u] of [['spin','°/s'],['laz','°'],['lel','°'],['hyst','°'],['npal','']]) $(k+'v').textContent = $(k).value + u; memory(); }
+function rock() { const m = DATA[+$('mat').value]; views.forEach(v => { v.reset(); v.drawAtlas(); }); $('steps').innerHTML = m.steps.map(s => `<div class="step"><b>${s.title}</b><p>${s.note}</p><img loading="lazy" src="${s.file}" alt="${s.title}"></div>`).join(''); }
+document.querySelectorAll('.bar input,.bar select').forEach(e => e.addEventListener('input', () => { labels(); if (e.id === 'mat') rock(); if (e.id === 'vlight' || e.id === 'marks') views.forEach(v => { v.reset(); v.drawAtlas(); }); if (e.id === 'shape') views.forEach(v => v.reset()); if (paused) frame(0); }));
+$('pause').onclick = () => { paused = !paused; $('pause').textContent = paused ? 'Play' : 'Pause'; };
+$('stepb').onclick = () => { paused = true; $('pause').textContent = 'Play'; frame(1/30); };
+labels(); rock();
+let last = performance.now(), acc = 0;
+function tick(t) { acc += Math.min(.1, (t - last) / 1000); last = t; if (acc >= 1/30) { if (!paused) frame(1/30); acc %= 1/30; } requestAnimationFrame(tick); }
+frame(0); if (!query.get('still')) requestAnimationFrame(tick);
+</script></body></html>
