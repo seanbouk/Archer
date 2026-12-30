@@ -418,7 +418,9 @@ This leans towards horror: the moment of darkness after each shot is where the f
      | 2: split in 4 within 5 m, in 16 within 2 m | 336 | 9.9 ms | 16.9 ms |
      | 3: twice those distances | 792 | 12.8 ms | 27.6 ms |
 
-   - 30 fps is 33 ms, and the two run side by side, so all four fit. **The CPU is the limit, not the VDP1:** about 20 us for each extra quad, against about 5 us to draw it. The slave could build half the list, as in Christmas Carol.
+   - **Now on gouraud through the palettes (§1), with the new dark curve.** Worst frames, draw and CPU: detail 0 9.9 / 18.8 ms, 1 9.5 / 21.1, 2 10.4 / 27.0, 3 13.3 / 41.2. The light at 926 corners is 8 ms of it, and it lights corners nobody can see, so that's the first thing to trim. The table above is the old darkening.
+   - X paints true black blue, to check where the dark really starts. Rock too dark to see is now drawn plain black when it's nearer than the flame, so a flying arrow's light can't show through a dark bend.
+   - 30 fps is 33 ms, and the two run side by side, so all four fit (with the old darkening; detail 3 no longer does). **The CPU is the limit, not the VDP1:** about 20 us for each extra quad, against about 5 us to draw it. The slave could build half the list, as in Christmas Carol.
    - Darkness culling works: with the light held, about half the quads facing the view are too dark to draw.
    - The bounce needs one channel, not three, as each quad has one brightness (`src/lighting/mono.c`): 58 sweeps/s for 17,664 links, about 1M links/s.
    - Not in it: shadows for the flying arrow (spike 6).

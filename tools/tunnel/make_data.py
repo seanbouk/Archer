@@ -12,6 +12,7 @@ LEN, SIDES, RHO, INTENSITY = 44, 12, 0.45, 6.0
 MAX_LINKS = 32
 FLAME = np.array([1.0, 0.80, 0.56])
 KEEP = [min(31, round(32 * 2 ** (-k / 8))) for k in range(7)] + [2]     # of 32, per ratio register
+G_FLOOR = 0.022             # gouraud's dimmest: only the brightest few of a rock's 16 colours still show, so it dissolves
 Z0 = LEN / 2
 
 
@@ -128,6 +129,61 @@ def level_words():
     return np.where(t < v.min() * 0.72, 0xFFFF, w[best])
 
 
+def rgb15_hue(c):
+    """rgb15 for dark colours: of the 8 ways to round, the one that keeps both brightness and hue. Rounding
+    each channel alone turns dim brown rock green or red."""
+    t = np.clip(np.asarray(c, float) / 255 * 31, 0, 31)
+    lo = np.floor(t)
+    opts = np.stack([np.minimum(31, lo + [i & 1, i >> 1 & 1, i >> 2]) for i in range(8)])
+    e = opts - t[None]
+    y = e @ [0.35, 0.5, 0.15]
+    q = np.take_along_axis(opts, (4 * y ** 2 + (e[..., 0] - e[..., 1]) ** 2 + 0.6 * (e[..., 1] - e[..., 2]) ** 2).argmin(0)[None, ..., None], 0)[0].astype(int)
+    return 0x8000 | q[..., 2] << 10 | q[..., 1] << 5 | q[..., 0]
+
+
+def sixteen(pal, tex):
+    """64 colours down to 16 (k-means, weighted by use), and the same textures packed 2 texels a byte"""
+    n = np.bincount(tex, minlength=64) + 1e-3
+    c = pal[np.argsort(pal.sum(1))[np.linspace(1, 62, 16).astype(int)]].copy()
+    for _ in range(40):
+        near = ((pal[:, None] - c[None]) ** 2).sum(-1).argmin(1)
+        for k in range(16):
+            if (near == k).any(): c[k] = np.average(pal[near == k], axis=0, weights=n[near == k])
+    near = ((pal[:, None] - c[None]) ** 2).sum(-1).argmin(1)
+    err = np.sqrt((n[:, None] * (pal - c[near]) ** 2).sum() / n.sum() / 3)
+    t = near[tex]
+    return c, (t[0::2] << 4 | t[1::2]).astype(np.uint8), err
+
+
+def level_words_g():
+    """Brightness of levels 0 (black) to 31 (full), and the level for each light. Even steps of the fourth root:
+    equal ratios (A to C) leave a cliff at the dark end, where most of a texture would go black at once."""
+    lo = G_FLOOR ** 0.25
+    v = np.concatenate([[0], (lo + (1 - lo) * np.arange(31) / 30) ** 4])
+    x = 1 + 30 * ((np.arange(1025) / 1024) ** 0.25 - lo) / (1 - lo)
+    return v, np.clip(np.round(x), 0, 31).astype(int)
+
+
+def shade_points(V, quads):
+    """Where gouraud needs light: each corner of each quad, sharing where the rock is smooth. A corner's normal
+    averages the quads round it that turn less than 50 degrees from its own; its bounce is theirs too."""
+    at = {}
+    for q, (c, *_r) in enumerate(quads):
+        for i in set(c): at.setdefault(i, []).append(q)
+    pos, nrm, near, corner, seen = [], [], [], [], {}
+    for q, (c, _c, n, _a, *kind) in enumerate(quads):
+        for i in c:
+            grp = [k for k in at[i] if quads[k][4:] == tuple(kind) and quads[k][2] @ n > 0.64]
+            m = norm(sum(quads[k][2] * quads[k][3] for k in grp))
+            key = (i, *np.round(m * 50).astype(int))
+            if key not in seen:
+                seen[key] = len(pos)
+                pos.append(V[i]); nrm.append(m)
+                near += (grp * 4)[:4] if len(grp) < 3 else (grp + grp[:1])[:4]
+            corner.append(seen[key])
+    return np.array(pos), np.array(nrm), near, corner
+
+
 def falloff():
     """light x 1/distance for (n . d): I / (max(d2, 0.35) d), in three tables by distance squared (Q8)"""
     out = []
@@ -142,7 +198,17 @@ def main():
     V, quads = geometry()
     F, start, lp, lw = links(V, quads)
     q10 = lambda p: np.round((np.asarray(p) - [0, 0, Z0]) * 1024).astype(int).reshape(-1)
-    tex, base, cram = textures(json.load(open(src))["materials"][:2])
+    mats = json.load(open(src))["materials"][:2]
+    tex64, base, _ = textures(mats)
+    half = len(tex64) // 2
+    levels, words = level_words_g()
+    tex, cram = b"", []
+    for i, m in enumerate(mats):
+        c, t, _ = sixteen(np.array(m["pal"], float).reshape(-1, 3), tex64[i * half:(i + 1) * half])
+        tex += t.tobytes()
+        cram += list(np.array([rgb15_hue(np.minimum(255, c * FLAME * k)) for k in levels]).T.reshape(-1))    # colour, then brightness
+    tex = np.frombuffer(tex, np.uint8)
+    spos, snrm, snear, corner = shade_points(V, quads)
     zs = np.arange(LEN * 8 + 1) / 8
     path = np.stack([cx(zs) * 1024, cy(zs) * 1024, np.arctan(1.8 * 0.11 * np.cos(zs * 0.11)) * 4096 / (2 * np.pi)], -1)
     arrays = [("int16_t", "tn_vert", q10(V)), ("uint16_t", "tn_quad", np.array([q[0] for q in quads]).reshape(-1)),
@@ -151,13 +217,15 @@ def main():
               ("uint8_t", "tn_mat", [q[4] for q in quads]),
               ("uint16_t", "tn_link_start", start), ("uint16_t", "tn_link_patch", lp), ("int16_t", "tn_link_weight", lw),
               ("uint8_t", "tn_tex", tex), ("uint16_t", "tn_tex_base", base), ("uint16_t", "tn_cram", cram),
-              ("uint8_t", "tn_keep", KEEP), ("uint16_t", "tn_level", level_words()), ("uint32_t", "tn_falloff", falloff()),
+              ("uint8_t", "tn_level", words),
+              ("int16_t", "tn_spos", q10(spos)), ("int16_t", "tn_snrm", np.round(snrm * 16384).astype(int).reshape(-1)),
+              ("uint16_t", "tn_snear", snear), ("uint16_t", "tn_corner", corner), ("uint32_t", "tn_falloff", falloff()),
               ("int16_t", "tn_path", np.round(path).astype(int).reshape(-1)),
               ("int16_t", "tn_sin", np.round(np.sin(np.arange(5120) * 2 * np.pi / 4096) * 16384).astype(int))]
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "tunnel_data.h"), "w", newline="\n") as f:
         f.write("/* made by tools/tunnel/make_data.py */\n#ifndef TUNNEL_DATA_H\n#define TUNNEL_DATA_H\n#include <stdint.h>\n")
-        for k, v in dict(TN_VERTS=len(V), TN_QUADS=len(quads), TN_LINKS=len(lp), TN_TEX_BYTES=len(tex), TN_SIDES=SIDES, TN_LEN=LEN).items():
+        for k, v in dict(TN_VERTS=len(V), TN_QUADS=len(quads), TN_LINKS=len(lp), TN_TEX_BYTES=len(tex), TN_CRAM=len(cram), TN_SHADES=len(spos), TN_SIDES=SIDES, TN_LEN=LEN).items():
             f.write(f"#define {k} {v}\n")
         f.writelines(f"extern const {t} {k}[{len(v)}];\n" for t, k, v in arrays)
         f.write("#endif\n")

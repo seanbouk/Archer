@@ -26,7 +26,7 @@ There's no game yet, only spikes. Start with [docs/design.md](docs/design.md): t
     python tools/tunnel/make_data.py private/sim/textures.json saturn/tunnel/gen
     wsl -d Ubuntu-24.04 -- bash saturn/build.sh tunnel
 
-- **Pad:** up and down walk, left and right turn, A or C shoot, B changes how finely near quads are split (0-3), START hides the text.
+- **Pad:** up and down walk, left and right turn, A or C shoot, B changes how finely near quads are split (0-3), X paints true black blue, START hides the text.
 - **Y runs the survey:** about 25 seconds stepping through the whole tunnel, then a table of average and worst times.
 - Test build flags are listed at the top of `main.c`.
 

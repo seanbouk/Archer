@@ -15,7 +15,8 @@ import json, os, sys
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tunnel"))
-from make_data import FLAME, INTENSITY, KEEP, MAX_LINKS, RHO, falloff, level_words, norm, textures
+from make_data import (FLAME, INTENSITY, KEEP, MAX_LINKS, RHO, falloff, level_words, level_words_g, norm, rgb15_hue, shade_points,
+                       sixteen, textures)
 
 SEG = 36
 RINGS = [(0, 1.0), (1.0, 1.03), (2.0, 1.0), (3.0, 0.88), (3.8, 0.62), (4.3, 0.3)]      # height, share of the radius
@@ -24,7 +25,6 @@ LEDGE = 0.3
 PPM = 32                    # water texels a metre
 B_LEVELS, C_LEVELS = 31, 55
 DIMMEST = 30 / 7            # stops below full, for A to C
-G_FLOOR = 0.022             # gouraud's dimmest: only the brightest few of a rock's 16 colours still show, so it dissolves
 
 
 def wall_r(a): return 6.1 + 0.6 * np.sin(2 * a + 1) + 0.35 * np.sin(5 * a) + 0.2 * np.sin(9 * a + 2)
@@ -130,66 +130,11 @@ def rgb15(c):
     return 0x8000 | q[..., 2] << 10 | q[..., 1] << 5 | q[..., 0]
 
 
-def rgb15_hue(c):
-    """rgb15 for dark colours: of the 8 ways to round, the one that keeps both brightness and hue. Rounding
-    each channel alone turns dim brown rock green or red."""
-    t = np.clip(np.asarray(c, float) / 255 * 31, 0, 31)
-    lo = np.floor(t)
-    opts = np.stack([np.minimum(31, lo + [i & 1, i >> 1 & 1, i >> 2]) for i in range(8)])
-    e = opts - t[None]
-    y = e @ [0.35, 0.5, 0.15]
-    q = np.take_along_axis(opts, (4 * y ** 2 + (e[..., 0] - e[..., 1]) ** 2 + 0.6 * (e[..., 1] - e[..., 2]) ** 2).argmin(0)[None, ..., None], 0)[0].astype(int)
-    return 0x8000 | q[..., 2] << 10 | q[..., 1] << 5 | q[..., 0]
-
-
-def sixteen(pal, tex):
-    """64 colours down to 16 (k-means, weighted by use), and the same textures packed 2 texels a byte"""
-    n = np.bincount(tex, minlength=64) + 1e-3
-    c = pal[np.argsort(pal.sum(1))[np.linspace(1, 62, 16).astype(int)]].copy()
-    for _ in range(40):
-        near = ((pal[:, None] - c[None]) ** 2).sum(-1).argmin(1)
-        for k in range(16):
-            if (near == k).any(): c[k] = np.average(pal[near == k], axis=0, weights=n[near == k])
-    near = ((pal[:, None] - c[None]) ** 2).sum(-1).argmin(1)
-    err = np.sqrt((n[:, None] * (pal - c[near]) ** 2).sum() / n.sum() / 3)
-    t = near[tex]
-    return c, (t[0::2] << 4 | t[1::2]).astype(np.uint8), err
-
-
 def level_words_b(n):
     v = 2 ** (-np.arange(n) * DIMMEST / (n - 1))
     t = np.maximum(np.arange(1025) / 1024, 1e-5)
     best = np.abs(np.log(t)[:, None] - np.log(v)[None]).argmin(1)
     return v, np.where(t < v[-1] * 0.72, 0xFFFF, best << 4)
-
-
-def level_words_g():
-    """Brightness of levels 0 (black) to 31 (full), and the level for each light. Even steps of the fourth root:
-    equal ratios (A to C) leave a cliff at the dark end, where most of a texture would go black at once."""
-    lo = G_FLOOR ** 0.25
-    v = np.concatenate([[0], (lo + (1 - lo) * np.arange(31) / 30) ** 4])
-    x = 1 + 30 * ((np.arange(1025) / 1024) ** 0.25 - lo) / (1 - lo)
-    return v, np.clip(np.round(x), 0, 31).astype(int)
-
-
-def shade_points(V, quads):
-    """Where gouraud needs light: each corner of each quad, sharing where the rock is smooth. A corner's normal
-    averages the quads round it that turn less than 50 degrees from its own; its bounce is theirs too."""
-    at = {}
-    for q, (c, *_r) in enumerate(quads):
-        for i in set(c): at.setdefault(i, []).append(q)
-    pos, nrm, near, corner, seen = [], [], [], [], {}
-    for q, (c, _c, n, _a, mat, solid) in enumerate(quads):
-        for i in c:
-            grp = [k for k in at[i] if quads[k][4] == mat and quads[k][5] == solid and quads[k][2] @ n > 0.64]
-            m = norm(sum(quads[k][2] * quads[k][3] for k in grp))
-            key = (i, *np.round(m * 50).astype(int))
-            if key not in seen:
-                seen[key] = len(pos)
-                pos.append(V[i]); nrm.append(m)
-                near += (grp * 4)[:4] if len(grp) < 3 else (grp + grp[:1])[:4]
-            corner.append(seen[key])
-    return np.array(pos), np.array(nrm), near, corner
 
 
 def level_words_copies():

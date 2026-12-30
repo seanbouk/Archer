@@ -1,15 +1,16 @@
 /*
- * Spike 4: the darkening simulator's tunnel on the Saturn. One bounce patch per quad, one brightness
- * per drawn quad, plain textures. How many quads fit at 30 fps?
+ * Spike 4: the darkening simulator's tunnel on the Saturn. One bounce patch per quad, plain textures. How many
+ * quads fit at 30 fps? Darkened by gouraud through the palettes, as in saturn/water (docs/design.md, section 1).
  *
  *   master - arrow light on every patch, transform, sort, draw list. A quad near the camera is drawn as
- *            2 x 2 or 4 x 4 pieces, each with its own light from the arrow and its patch's bounce.
+ *            2 x 2 or 4 x 4 pieces, with the arrow's light worked out again at each corner.
  *   slave  - sweeps the bounce, for ever.
  *
  * Up/down walk, left/right turn, A or C shoot, B more or fewer pieces, START hides the text.
+ * X paints whatever is truly black blue, to see where it is.
  * Y surveys: steps through the whole tunnel looking three ways, at all four details, then shows a table
  * of the average and worst frames until a button is pressed.
- * Test builds: HOLD_Z=<cm>, HOLD_YAW=<4096ths>, DETAIL=0..3, AUTO_SHOOT, NO_HUD,
+ * Test builds: BLUE (start with X pressed), HOLD_Z=<cm>, BRIGHT=<of 256>, HOLD_LIGHT=<metres ahead>, HOLD_YAW=<4096ths>, DETAIL=0..3, AUTO_SHOOT, NO_HUD,
  * SURVEY (start with the survey),
  * NO_HANDS, NO_BOUNCE (the slave idle, to see what sharing the bus costs).
  */
@@ -26,7 +27,8 @@
 #define EDGE_X 720              /* the view's sides, x/z in Q10, and top and bottom (y before the aspect) */
 #define EDGE_Y 471
 #define NEAR_Z 123              /* 0.12 m, Q10 */
-#define CRAM_BASE 256           /* past the text's colours; keeps every pixel's code off 0 (transparent) */
+#define CRAM_ROCK 256           /* 512 colours a material: 16, each at 32 brightnesses */
+#define BLACK 2016              /* a plain black, for unlit rock with something lit behind it */
 
 #define NBUCKETS 384            /* 12.5 cm of depth each */
 #define MAX_CMDS 2000
@@ -64,8 +66,10 @@ static vdp1_cmdt_t _cmdts[MAX_CMDS] __aligned(32);
 static vdp1_cmdt_list_t _list = { .cmdts = _cmdts, .count = 0 };
 static vdp1_vram_partitions_t _vram;
 static uint16_t _head[NBUCKETS], _tail[NBUCKETS];
-static uint32_t _ncmd, _nsplit, _ndark;
-static uint16_t _w_ctrl, _w_pmod, _tex0;
+static uint32_t _ncmd, _ndark;
+static uint16_t _w_ctrl, _w_pmod, _w_poly, _w_flat, _tex0, _lut0, _grd0;
+static uint32_t _gt[MAX_CMDS][2];       /* a gouraud table a command */
+static uint16_t _sdir[TN_SHADES], _sbnc[TN_SHADES];     /* light at the corners: the arrow's, the bounce */
 static vert_t _v[TN_VERTS];
 
 static vec_t _cam, _light, _light_cam, _vel;
@@ -139,9 +143,22 @@ _light_patches(void)
     }
 }
 
+/* The same at every corner. */
+static void
+_light_corners(void)
+{
+    const int16_t *c = tn_spos, *n = tn_snrm;
+    const uint16_t *k = tn_snear;
+    for (uint32_t i = 0; i < TN_SHADES; i++, c += 3, n += 3, k += 4) {
+        const uint32_t e = _arrow(n[0], n[1], n[2], _light.x - c[0], _light.y - c[1], _light.z - c[2]);
+        _sdir[i] = (uint16_t)(e > 32767 ? 32767 : e);
+        _sbnc[i] = (uint16_t)((uint32_t)(_indirect[k[0]] + _indirect[k[1]] + _indirect[k[2]] + _indirect[k[3]]) >> 2);
+    }
+}
+
 /* ------------------------------------------------------------------ drawing */
 
-static inline uint16_t
+static inline uint8_t
 _level(uint32_t light)
 {
     light >>= 2;
@@ -199,10 +216,10 @@ _transform(void)
 }
 
 /* One command, linked into its depth bucket. */
-static inline __always_inline void
-_emit(const vert_t *a, const vert_t *b, const vert_t *c, const vert_t *d, uint32_t tex, uint32_t size, uint16_t colr)
+static inline __always_inline vdp1_cmdt_t *
+_link(const vert_t *a, const vert_t *b, const vert_t *c, const vert_t *d)
 {
-    if (_ncmd >= MAX_CMDS - 8) return;
+    if (_ncmd >= MAX_CMDS - 8) return &_cmdts[MAX_CMDS - 1];
     const uint32_t i = _ncmd++;
     vdp1_cmdt_t * const m = &_cmdts[i];
     uint32_t bk = (uint32_t)(a->z + b->z + c->z + d->z) >> 9;
@@ -210,15 +227,41 @@ _emit(const vert_t *a, const vert_t *b, const vert_t *c, const vert_t *d, uint32
     if (_head[bk] == NO_CMD) _tail[bk] = (uint16_t)i;
     m->cmd_link = (uint16_t)(_head[bk] << 2);
     _head[bk] = (uint16_t)i;
-    m->cmd_ctrl = _w_ctrl;
-    m->cmd_pmod = _w_pmod;
-    m->cmd_colr = colr;
-    m->cmd_srca = (uint16_t)(_tex0 + (tex >> 3));
-    m->cmd_size = (uint16_t)(size >> 3 << 8 | size);
     m->cmd_xa = a->sx; m->cmd_ya = a->sy;
     m->cmd_xb = b->sx; m->cmd_yb = b->sy;
     m->cmd_xc = c->sx; m->cmd_yc = c->sy;
     m->cmd_xd = d->sx; m->cmd_yd = d->sy;
+    return m;
+}
+
+/* Rock, with its brightness at each corner. The pixels come out of the look-up table at 16, so gouraud's own 16
+ * (no change) is subtracted for us: a corner's value is simply its level. Green and blue stay at 16. */
+static inline __always_inline void
+_emit(const vert_t *a, const vert_t *b, const vert_t *c, const vert_t *d, uint32_t tex, uint32_t size, uint16_t colr,
+      uint32_t la, uint32_t lb, uint32_t lc, uint32_t ld)
+{
+    #define N16 0xC200
+    vdp1_cmdt_t * const m = _link(a, b, c, d);
+    const uint32_t i = (uint32_t)(m - _cmdts);
+    m->cmd_ctrl = _w_ctrl;
+    m->cmd_pmod = _w_pmod;
+    m->cmd_colr = colr;
+    m->cmd_srca = (uint16_t)(_tex0 + (tex >> 4));
+    m->cmd_size = (uint16_t)(size >> 3 << 8 | size);
+    m->cmd_grda = (uint16_t)(_grd0 + i);
+    _gt[i][0] = (N16 | la) << 16 | N16 | lb;
+    _gt[i][1] = (N16 | lc) << 16 | N16 | ld;
+}
+
+/* Rock too dark to see: nothing, unless it's nearer than the flame and so might hide something lit. */
+static inline __always_inline void
+_dark(const vert_t *a, const vert_t *b, const vert_t *c, const vert_t *d)
+{
+    if (a->z > _light_cam.z) { _ndark++; return; }
+    vdp1_cmdt_t * const m = _link(a, b, c, d);
+    m->cmd_ctrl = _w_poly;
+    m->cmd_pmod = _w_flat;
+    m->cmd_colr = BLACK;
 }
 
 /* A quad near the camera, as n x n pieces. The pieces are small enough that one reaching behind the
@@ -245,32 +288,41 @@ _split(uint32_t q, const uint16_t *vi, const uint32_t sh, uint16_t base)
         lx += dlx; ly += dly; lz += dlz;
         rx += drx; ry += dry; rz += drz;
     }
-    const int16_t *nw = &tn_normal[q * 3];
-    const int32_t nx = _mulhi(nw[0] << 4, _c14) - _mulhi(nw[2] << 4, _s14), ny = nw[1];
-    const int32_t nz = _mulhi(nw[0] << 4, _s14) + _mulhi(nw[2] << 4, _c14);
-    const uint32_t bounce = (uint32_t)_indirect[q];
+    static uint8_t lg[5][5];
+    const uint16_t * const k = &tn_corner[q * 4];
+    vec_t cn[4];
+    int32_t cb[4];
+    for (uint32_t i = 0; i < 4; i++) {
+        const int16_t *w = &tn_snrm[k[i] * 3];
+        cn[i] = (vec_t){ _mulhi(w[0] << 4, _c14) - _mulhi(w[2] << 4, _s14), w[1], _mulhi(w[0] << 4, _s14) + _mulhi(w[2] << 4, _c14) };
+        cb[i] = _sbnc[k[i]];
+    }
+    for (int32_t v = 0; v <= n; v++)
+        for (int32_t u = 0; u <= n; u++) {
+            const int32_t wa = (n - u) * (n - v), wb = u * (n - v), wc = u * v, wd = (n - u) * v;
+            #define MIX(f) ((cn[0].f * wa + cn[1].f * wb + cn[2].f * wc + cn[3].f * wd) >> (2 * sh))
+            const vert_t * const o = &g[v][u];
+            const uint32_t e = _arrow(MIX(x), MIX(y), MIX(z), _light_cam.x - o->x, _light_cam.y - o->y, _light_cam.z - o->z);
+            lg[v][u] = _level(e + ((uint32_t)(cb[0] * wa + cb[1] * wb + cb[2] * wc + cb[3] * wd) >> (2 * sh)));
+        }
     const uint16_t *tb = &tn_tex_base[tn_mat[q] * 12 + sh * 5];
     uint32_t cell = 0;
     for (int32_t v = 0; v < n; v++)
         for (int32_t u = 0; u < n; u++, cell++) {
             const vert_t *a = &g[v][u], *b = a + 1, *c = b + 5, *d = a + 5;
             if ((a->code & b->code & c->code & d->code) || ((a->code | b->code | c->code | d->code) & 16)) continue;
-            const uint32_t e = _arrow(nx, ny, nz,
-                                      _light_cam.x - ((a->x + b->x + c->x + d->x) >> 2),
-                                      _light_cam.y - ((a->y + b->y + c->y + d->y) >> 2),
-                                      _light_cam.z - ((a->z + b->z + c->z + d->z) >> 2));
-            const uint16_t lv = _level(e + bounce);
-            if (lv == 0xFFFF) { _ndark++; continue; }
+            const uint8_t * const l = &lg[v][u];
+            if (!(l[0] | l[1] | l[5] | l[6])) { _dark(a, b, c, d); continue; }
             /* smaller textures further away: a metre is 48 pixels at 4.75 m */
             const int32_t z = a->z;
-            const uint16_t colr = (uint16_t)(base + lv);
+            #define L l[0], l[1], l[6], l[5]
             if (sh == 2) {
-                if (z < 4864) _emit(a, b, c, d, tb[0] + (cell << 8), 16, colr);
-                else _emit(a, b, c, d, tb[1] + (cell << 6), 8, colr);
+                if (z < 4864) _emit(a, b, c, d, tb[0] + (cell << 8), 16, base, L);
+                else _emit(a, b, c, d, tb[1] + (cell << 6), 8, base, L);
             } else {
-                if (z < 4864) _emit(a, b, c, d, tb[0] + (cell << 10), 32, colr);
-                else if (z < 9728) _emit(a, b, c, d, tb[1] + (cell << 8), 16, colr);
-                else _emit(a, b, c, d, tb[2] + (cell << 6), 8, colr);
+                if (z < 4864) _emit(a, b, c, d, tb[0] + (cell << 10), 32, base, L);
+                else if (z < 9728) _emit(a, b, c, d, tb[1] + (cell << 8), 16, base, L);
+                else _emit(a, b, c, d, tb[2] + (cell << 6), 8, base, L);
             }
         }
 }
@@ -283,7 +335,7 @@ _build(void)
 {
     for (uint32_t b = 0; b < NBUCKETS; b++) _head[b] = NO_CMD;
     _ncmd = FIRST;
-    _nsplit = _ndark = 0;
+    _ndark = 0;
     const int32_t z4 = _split_z[_detail][0], z2 = _split_z[_detail][1];
 
     const uint16_t *vi = tn_quad;
@@ -292,18 +344,20 @@ _build(void)
         const vert_t *A = &_v[vi[0]], *B = &_v[vi[1]], *C = &_v[vi[2]], *D = &_v[vi[3]];
         if (A->code & B->code & C->code & D->code) continue;
         if (n[0] * ((_cam.x - c[0]) >> 2) + n[1] * ((_cam.y - c[1]) >> 2) + n[2] * ((_cam.z - c[2]) >> 2) <= 0) continue;
-        const uint16_t base = (uint16_t)(CRAM_BASE + tn_mat[q] * 256);
+        const uint16_t base = (uint16_t)(_lut0 + tn_mat[q] * 4);
         int32_t z = A->z;
         if (B->z < z) z = B->z;
         if (C->z < z) z = C->z;
         if (D->z < z) z = D->z;
-        if (z < z4 || z < NEAR_Z) { _nsplit++; _split4(q, vi, base); continue; }
-        if (z < z2) { _nsplit++; _split2(q, vi, base); continue; }
-        const uint16_t lv = _level((uint32_t)_direct[q] + (uint32_t)_indirect[q]);
-        if (lv == 0xFFFF) { _ndark++; continue; }
+        if (z < z4 || z < NEAR_Z) { _split4(q, vi, base); continue; }
+        if (z < z2) { _split2(q, vi, base); continue; }
+        const uint16_t * const cr = &tn_corner[q * 4];
+        uint32_t l[4];
+        for (uint32_t i = 0; i < 4; i++) l[i] = _level((uint32_t)_sdir[cr[i]] + _sbnc[cr[i]]);
+        if (!(l[0] | l[1] | l[2] | l[3])) { _dark(A, B, C, D); continue; }
         static const uint8_t size[4] = { 64, 32, 16, 8 };
         const uint32_t k = z < 4864 ? 0 : z < 9728 ? 1 : z < 19456 ? 2 : 3;    /* 48, 24, 12 pixels a metre */
-        _emit(A, B, C, D, tn_tex_base[tn_mat[q] * 12 + k], size[k], (uint16_t)(base + lv));
+        _emit(A, B, C, D, tn_tex_base[tn_mat[q] * 12 + k], size[k], base, l[0], l[1], l[2], l[3]);
     }
 }
 
@@ -357,6 +411,17 @@ _finish(void)
     _list.count = (uint16_t)_ncmd;
 }
 
+/* The rock's colours, with black as black or as blue. The back screen is behind everything not drawn. */
+static void
+_colours_set(bool blue)
+{
+    const uint16_t black = blue ? 0x8000 | 31 << 10 | 8 << 5 : 0x8000;
+    volatile uint16_t * const cram = (volatile uint16_t *)VDP2_CRAM(0);
+    for (uint32_t i = 0; i < TN_CRAM; i++) cram[CRAM_ROCK + i] = tn_cram[i] == 0x8000 ? black : tn_cram[i];
+    cram[BLACK] = black;
+    *(volatile uint16_t *)VDP2_VRAM_ADDR(3, 0x01FFFE) = black;
+}
+
 static void
 _video_init(void)
 {
@@ -365,7 +430,7 @@ _video_init(void)
 
     /* draw only once a list has fully arrived (see saturn/boot) */
     vdp1_sync_interval_set(-1);
-    vdp1_vram_partitions_set(MAX_CMDS + 8, (TN_TEX_BYTES + 31) & ~31, 16, 1);
+    vdp1_vram_partitions_set(MAX_CMDS + 8, (TN_TEX_BYTES + 31) & ~31, MAX_CMDS + 4, 1);
     vdp1_vram_partitions_get(&_vram);
     memcpy((void *)_vram.texture_base, tn_tex, TN_TEX_BYTES);
     _tex0 = (uint16_t)(((uintptr_t)_vram.texture_base >> 3) & 0xFFFF);
@@ -377,17 +442,12 @@ _video_init(void)
     for (uint32_t i = 0; i < 3; i++)
         for (uint32_t k = 0; k < 4; k++) _vram.gouraud_base[i].colors[k] = g[i][k];
 
-    volatile uint16_t * const cram = (volatile uint16_t *)VDP2_CRAM(CRAM_BASE * 2);
-    for (uint32_t i = 0; i < 512; i++) cram[i] = tn_cram[i];
-
-    /* sprite colour calculation against the black back screen; ratio 0 = 31:1, 31 = 0:32 */
-    vdp2_ioregs_t * const r = vdp2_regs_get();
-    r->spctl = (uint16_t)((r->spctl & ~0x3700) | (6 << 8));
-    r->ccrsa = (uint16_t)((31 - tn_keep[1]) << 8 | (31 - tn_keep[0]));
-    r->ccrsb = (uint16_t)((31 - tn_keep[3]) << 8 | (31 - tn_keep[2]));
-    r->ccrsc = (uint16_t)((31 - tn_keep[5]) << 8 | (31 - tn_keep[4]));
-    r->ccrsd = (uint16_t)((31 - tn_keep[7]) << 8 | (31 - tn_keep[6]));
-    r->ccctl |= 0x0040;
+    /* a texel's 16 colours at the middle brightness, for each material: the low 5 bits are the brightness, the next 4
+     * the colour, so gouraud's "red" slides a pixel between darkened palettes */
+    _lut0 = (uint16_t)(((uintptr_t)_vram.clut_base >> 3) & 0xFFFF);
+    _grd0 = (uint16_t)((((uintptr_t)&_vram.gouraud_base[4]) >> 3) & 0xFFFF);
+    volatile uint16_t * const lut = (volatile uint16_t *)_vram.clut_base;
+    for (uint32_t i = 0; i < 32; i++) lut[i] = (uint16_t)(CRAM_ROCK + i * 32 + 16);
 
     vdp2_sync();                    /* sends the registers; after this only the text needs it */
     vdp2_sync_wait();
@@ -411,7 +471,7 @@ _video_init(void)
 
     /* the words every rock quad shares: every index is a colour (no transparent 0, no end codes) */
     static const vdp1_cmdt_draw_mode_t mode = {
-        .cc_mode = 0, .color_mode = VDP1_CMDT_CM_CB_64, .trans_pixel_disable = 1, .end_code_disable = 1
+        .cc_mode = 4, .color_mode = VDP1_CMDT_CM_CLUT_16, .trans_pixel_disable = 1, .end_code_disable = 1
     };
     vdp1_cmdt_t t;
     memset(&t, 0, sizeof(t));
@@ -420,6 +480,13 @@ _video_init(void)
     vdp1_cmdt_link_type_set(&t, VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
     _w_ctrl = t.cmd_ctrl;
     _w_pmod = t.cmd_pmod;
+    static const vdp1_cmdt_draw_mode_t flat = { .trans_pixel_disable = 1, .end_code_disable = 1 };
+    memset(&t, 0, sizeof(t));
+    vdp1_cmdt_polygon_set(&t);
+    vdp1_cmdt_draw_mode_set(&t, flat);
+    vdp1_cmdt_link_type_set(&t, VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
+    _w_poly = t.cmd_ctrl;
+    _w_flat = t.cmd_pmod;
 }
 
 /* ------------------------------------------------------------------ the arrow */
@@ -450,6 +517,12 @@ main(void)
     dbgio_printf("\x1b[H\x1b[2J");
     dbgio_flush();
     _video_init();
+#ifdef BLUE
+    bool blue = true;
+#else
+    bool blue = false;
+#endif
+    _colours_set(blue);
 
     _lt = (lt1_system){
         .num_patches = TN_QUADS, .link_start = tn_link_start, .link_patch = tn_link_patch, .link_weight = tn_link_weight,
@@ -500,6 +573,7 @@ main(void)
         if (b & PERIPHERAL_DIGITAL_LEFT) yaw -= 15 * dt;
         if (b & PERIPHERAL_DIGITAL_RIGHT) yaw += 15 * dt;
         if (hit & PERIPHERAL_DIGITAL_B) _detail = (_detail + 1) & 3;
+        if (hit & PERIPHERAL_DIGITAL_X) { blue = !blue; _colours_set(blue); }
         if (hit & PERIPHERAL_DIGITAL_START) {
             hud = !hud;
             if (!hud) { dbgio_printf("\x1b[H\x1b[2J"); dbgio_flush(); vdp2_sync(); }
@@ -563,8 +637,16 @@ main(void)
             if (fade >= 256) { fade = 256; state = HELD; }
         }
         _bright = (uint32_t)fade;
-#ifndef HOLD_Z
+#ifdef BRIGHT
+        _bright = BRIGHT;
+#elif !defined HOLD_Z
         _bright = (_bright * (uint32_t)(256 + ((_sin((int32_t)(now * 142)) * 18 + _sin((int32_t)(now * 323)) * 13) >> 14))) >> 8;
+#endif
+#ifdef HOLD_LIGHT        /* a flying arrow, stopped */
+        {
+            const int16_t *w = &tn_path[((z + HOLD_LIGHT * 1024) >> 7) * 3];
+            _light = (vec_t){ w[0], w[1] + 256, z + HOLD_LIGHT * 1024 - TN_LEN * 512 };
+        }
 #endif
         const int32_t lx = (_light.x - _cam.x) << 4, lz = (_light.z - _cam.z) << 4;
         _light_cam.x = _mulhi(lx, _c14) - _mulhi(lz, _s14);
@@ -572,6 +654,7 @@ main(void)
         _light_cam.z = _mulhi(lx, _s14) + _mulhi(lz, _c14);
 
         _light_patches();
+        _light_corners();
         const uint16_t f1 = cpu_frt_count_get();
         _transform();
         _build();
@@ -614,6 +697,8 @@ main(void)
         }
         vdp1_sync_cmdt_list_put(&_list, 0);
         vdp1_sync_put_wait();
+        volatile uint32_t *o = (volatile uint32_t *)&_vram.gouraud_base[4 + FIRST];
+        for (uint32_t i = FIRST; i < quads + FIRST; i++) { *o++ = _gt[i][0]; *o++ = _gt[i][1]; }
         _drawn = false;
         t_start = cpu_frt_count_get();
         vdp1_sync_render();
@@ -629,9 +714,9 @@ main(void)
             if (hud && !table) {
                 dbgio_printf("\x1b[H\x1b[2J%lu fps  %lu quads  detail %lu (B)\n"
                              "draw %lu.%lu ms  light %lu.%lu  build %lu.%lu\n"
-                             "bounce %lu/s  split %lu  dark %lu\n",
+                             "bounce %lu/s  dark %lu  X black=%s\n",
                              (frames * 60 + el / 2) / el, quads, _detail, v / 10, v % 10, l / 10, l % 10, bu / 10, bu % 10,
-                             (sw - s0) * 60 / el, _nsplit, _ndark);
+                             (sw - s0) * 60 / el, _ndark, blue ? "BLUE" : "BLACK");
                 dbgio_flush();
                 vdp2_sync();
             }
