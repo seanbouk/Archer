@@ -408,7 +408,7 @@ This leans towards horror: the moment of darkness after each shot is where the f
    - `lighting.c` on the slave gives exactly the numbers the PC predicts, at 83 sweeps/s for 8,192 links (0.68M links/s, with the slave doing nothing else).
    - The darkening from §1: all 32 levels come out within about 3% of the prediction, and an RGB gouraud strip in the same picture keeps its full brightness.
 4. **Darkening on the Saturn:** the simulator's tunnel with plain textures, plus one RGB gouraud quad standing in for the hands. Done when it matches the simulator on hardware and we know how many quads fit at 30 fps. VDP1 fill rate is the biggest risk in the project, so build no cave content before this.
-   - **Status: built (`saturn/tunnel`), and passes in Mednafen; the real Saturn has to confirm the timings.** It matches the simulator: 98-99% correlation block by block, 6-8% darker overall.
+   - **Status: built (`saturn/tunnel`), and runs fine on the real Saturn with both CPUs drawing (31 Dec 2026).** The timings below are Mednafen's; the real ones haven't been noted down yet. It matches the simulator: 98-99% correlation block by block, 6-8% darker overall.
    - Worst frames over the whole tunnel looking three ways, held arrow, bounce running on the slave:
 
      | Detail | Quads | VDP1 draw | Master CPU |
@@ -438,7 +438,7 @@ This leans towards horror: the moment of darkness after each shot is where the f
    - The bounce needs one channel, not three, as each quad has one brightness (`src/lighting/mono.c`): 58 sweeps/s for 17,664 links, about 1M links/s.
    - Not in it: shadows for the flying arrow (spike 6).
 5. **Water:** one flooded room with a pillar and a mirrored copy, on real hardware. Are the limits in §1 acceptable?
-   - **Status: built (`saturn/water`), and all four darkening modes work on the real Saturn.** Still to check there: the text after the memory bank fix, and the timings it shows.
+   - **Status: built (`saturn/water`), and runs fine on the real Saturn: all four darkening modes, and both CPUs drawing.** Still to note down: the timings it shows there.
    - **The limits don't have to be accepted: darken with palettes alone.** Sharing the colour calculation costs nearly all the reflections (4 mirrored quads left against 35, in the view from the ledge). Dropping the normal maps freed the colour memory to do without it: see §6.
    - Worst frames, looking round from six places with the arrow held, palettes mode. CPU includes lighting the water:
 
