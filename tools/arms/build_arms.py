@@ -22,14 +22,15 @@ scene.render.fps = 30
 
 # ---------------------------------------------------------------- sizes
 SHOULDER, ELBOW, WRIST, KNUCKLE, FINGER, TIP = 0.0, 0.29, 0.55, 0.635, 0.675, 0.71     # along the straight arm, y
-AX, AZ = 0.19, -0.21            # where the arm lies in the rest pose
+AX, AY, AZ = 0.19, -0.06, -0.21         # the shoulder; the arm lies straight ahead of it in the rest pose
+FLOOR, ANKLE, KNEE, HIP = -1.50, -1.42, -1.03, -0.63   # the eye is 1.5 m up
 BOW = V((0, 0.5, -0.21))        # the grip, in the rest pose
 BRACE, HALF, REST = 0.15, 0.50, 0.03        # string to grip at rest; half the string; the arrow's height over the hand
 NOCK = BOW + V((0, -BRACE, REST))
 ARROW = 0.70
-FULL = 0.285                    # how far the string is pulled at full draw
+FULL = 0.33                     # how far the string is pulled at full draw
 HOOK, HOOK_AT = 0.036, -0.012         # the string bends above the top finger and below the bottom one: half the gap, and its middle from the nock
-GRIP_R = V((0.020, -0.112, -0.012))         # wrist from the nock, fingers hooked round the string
+GRIP_R = V((0.022, -0.100, -0.012))         # wrist from the nock: the string runs up the middle of the curled fingers, so it's hidden from every side
 GRIP_L = V((-0.030, -0.088, -0.012))        # and from the bow's grip
 
 
@@ -93,7 +94,7 @@ def arm_mesh(s):
     """s = 1 the right arm, -1 the left. Palm inwards, thumb up."""
     S = ".R" if s > 0 else ".L"
     m = Mesh("arm" + S)
-    at = lambda y, x=0, z=0: V((s * (AX + x), y, AZ + z))
+    at = lambda y, x=0, z=0: V((s * (AX + x), AY + y, AZ + z))
     X, Z = V((s, 0, 0)), V((0, 0, 1))
     b = lambda **k: {n + S: w for n, w in k.items()}
     R = lambda y, rx, rz, w, n=6, x=0, z=0: m.ring(at(y, x, z), X * rx, Z * rz, n, w)
@@ -141,6 +142,28 @@ def arrow_mesh():
     return m
 
 
+def body_mesh():
+    """everyone else but the arms: only for seeing what he's up to from outside. The game never draws it."""
+    m = Mesh("body")
+    def R(x, y, z, rx, ry, w, n=8): return m.ring(V((x, y, z)), V((rx, 0, 0)), V((0, ry, 0)), n, w)
+    m.loft([R(0, -.08, -.70, .10, .08, {"hips": 1}), R(0, -.08, -.62, .165, .11, {"hips": 1}), R(0, -.08, -.52, .145, .10, {"hips": .5, "spine": .5}),
+            R(0, -.07, -.40, .165, .11, {"spine": .5, "chest": .5}), R(0, -.07, -.27, .185, .115, {"chest": 1}), R(0, -.07, -.175, .145, .085, {"chest": 1}), R(0, -.07, -.15, .055, .05, {"chest": 1})], "sleeve", (True, False))
+    m.loft([R(0, -.07, -.17, .05, .05, {"chest": .5, "head": .5}), R(0, -.06, -.09, .052, .055, {"head": 1}), R(0, -.075, -.055, .068, .088, {"head": 1}), R(0, -.09, .03, .078, .098, {"head": 1}), R(0, -.10, .09, .066, .082, {"head": 1}), R(0, -.10, .125, .03, .04, {"head": 1})], "skin", (False, True))
+    m.loft([R(0, -.125, -.05, .070, .062, {"head": 1}), R(0, -.115, .04, .086, .092, {"head": 1}), R(0, -.105, .10, .074, .088, {"head": 1}), R(0, -.105, .137, .034, .04, {"head": 1})], "leather", (True, True))     # hair
+    for s, S in ((1, ".R"), (-1, ".L")):
+        x = s * .09
+        b = lambda **k: {n + S: w for n, w in k.items()}
+        m.loft([R(x, -.08, HIP + .03, .082, .092, {"hips": .6, "thigh" + S: .4}, 6), R(x, -.08, HIP - .12, .080, .088, b(thigh=1), 6), R(x, -.08, KNEE, .056, .060, b(thigh=.5, shin=.5), 6)], "rag")
+        m.loft([R(x, -.08, KNEE, .056, .060, b(thigh=.5, shin=.5), 6), R(x, -.09, KNEE - .13, .054, .062, b(shin=1), 6), R(x, -.09, ANKLE + .03, .040, .046, b(shin=1), 6), R(x, -.08, ANKLE - .01, .042, .055, b(shin=.3, foot=.7), 6)], "leather")
+        c = lambda y, z, rx, rz: m.ring(V((x, y, z)), V((rx, 0, 0)), V((0, 0, rz)), 4, b(foot=1))
+        m.loft([c(-.15, FLOOR + .040, .045, .056), c(-.04, FLOOR + .048, .056, .068), c(.06, FLOOR + .030, .060, .042), c(.12, FLOOR + .022, .045, .031)], "leather", (True, True))
+        a = lambda y, r: m.ring(V((s * (AX - .03 + y), AY, AZ + .012)), V((0, r, 0)), V((0, 0, r * 1.05)), 6, {"shoulder" + S: 1})
+        m.loft([a(-.05, .075), a(.03, .070), a(.075, .045)], "sleeve", (True, True))
+    q = m.ring(V((.10, -.215, -.52)), V((.045, 0, 0)), V((0, .035, 0)), 6, {"chest": 1}); q2 = m.ring(V((.17, -.215, -.12)), V((.05, 0, 0)), V((0, .04, 0)), 6, {"chest": 1})
+    m.loft([q, q2], "leather", (True, False))                  # the quiver
+    return m
+
+
 # ---------------------------------------------------------------- the rig
 arm = bpy.data.armatures.new("rig"); rig = bpy.data.objects.new("rig", arm); scene.collection.objects.link(rig)
 bpy.context.view_layer.objects.active = rig
@@ -159,20 +182,30 @@ def bone(name, head, tail, parent=None, up=UP, deform=True):
 
 F = V((0, 1, 0))
 bone("root", (0, -.1, -.5), (0, .0, -.5), deform=False)
-bone("chest", (0, -.05, -.45), (0, .05, -.45), "root", deform=False)
+# hips - spine - neck, and on the neck the head and (so it can turn without taking your eyes with it) the chest
+bone("hips", (0, -.08, HIP), (0, -.08, -.54), "root", F)
+bone("spine", (0, -.08, -.54), (0, -.07, -.40), "hips", F)
+bone("torso", (0, -.07, -.40), (0, -.07, -.20), "spine", F, deform=False)
+bone("chest", (0, -.07, -.40), (0, -.07, -.20), "torso", F)
+bone("head", (0, -.07, -.13), (0, -.07, .10), "torso", F)
+bone("view", (0, 0, 0), (0, .1, 0), "head", deform=False)       # where you look from; what you hold hangs off this
 for s, S in ((1, ".R"), (-1, ".L")):
-    p = lambda y, x=0, z=0: V((s * (AX + x), y, AZ + z))
-    bone("upper_arm" + S, p(SHOULDER), p(ELBOW, z=-.012), "chest")
+    x = s * .09
+    bone("thigh" + S, (x, -.08, HIP), (x, -.075, KNEE), "hips", F); bone("shin" + S, (x, -.075, KNEE), (x, -.08, ANKLE), "thigh" + S, F)
+    bone("foot" + S, (x, -.08, ANKLE), (x, .08, FLOOR + .02), "shin" + S)
+    bone("shoulder" + S, (s * .03, AY, AZ + .02), (s * AX, AY, AZ), "chest")
+for s, S in ((1, ".R"), (-1, ".L")):
+    p = lambda y, x=0, z=0: V((s * (AX + x), AY + y, AZ + z))
+    bone("upper_arm" + S, p(SHOULDER), p(ELBOW, z=-.012), "shoulder" + S)
     bone("forearm" + S, p(ELBOW, z=-.012), p(WRIST), "upper_arm" + S)
     bone("hand" + S, p(WRIST), p(KNUCKLE), "forearm" + S)
     bone("fingers1" + S, p(KNUCKLE), p(FINGER), "hand" + S)
     bone("fingers2" + S, p(FINGER), p(TIP), "fingers1" + S)
     bone("thumb1" + S, p(WRIST + .022, -.006, .026), p(WRIST + .050, -.012, .048), "hand" + S, V((s, 0, 0)))
     bone("thumb2" + S, p(WRIST + .050, -.012, .048), p(WRIST + .083, -.014, .058), "thumb1" + S, V((s, 0, 0)))
-    # the bow arm's elbow hangs; the pulling one stays out to the right as you turn, or it swings past your face
-    e = V((.95, -.25, -.55)) if s > 0 else V((-.55, .10, -.75))
-    bone("elbow" + S, e, e + F * .06, "root" if s > 0 else "chest", deform=False)
-bone("bow", BOW, BOW + F * .12, "root")
+    e = V((.95, -.25, -.55)) if s > 0 else V((-.60, .10, -.70))         # what each elbow points at
+    bone("elbow" + S, e, e + F * .06, "view", deform=False)
+bone("bow", BOW, BOW + F * .12, "view")
 bone("draw", NOCK, NOCK + F * .05, "bow")
 for s, n in ((1, "up"), (-1, "low")): bone(f"hook_{n}", NOCK + V((0, 0, HOOK_AT + s * HOOK)), NOCK + V((0, .02, HOOK_AT + s * HOOK)), "draw", deform=False)
 for s, n in ((1, "up"), (-1, "low")):
@@ -181,14 +214,15 @@ for s, n in ((1, "up"), (-1, "low")):
     bone(f"string_{n}", c, NOCK + V((0, 0, HOOK_AT + s * HOOK)), f"limb_{n}2", F)
 bone("hand_ik.L", BOW + GRIP_L, BOW + GRIP_L + F * .06, "bow", deform=False)
 bone("grip.R", NOCK + GRIP_R, NOCK + GRIP_R + F * .03, "draw", deform=False)
-bone("hand_ik.R", NOCK + GRIP_R, NOCK + GRIP_R + F * .06, "root", deform=False)
+bone("hand_ik.R", NOCK + GRIP_R, NOCK + GRIP_R + F * .06, "view", deform=False)
 bone("arrow_on_string", NOCK, NOCK + F * .04, "draw", deform=False)
-W = V((AX, WRIST, AZ))
+W = V((AX, AY + WRIST, AZ))
 bone("arrow_in_hand", W - GRIP_R, W - GRIP_R + F * .04, "hand.R", deform=False)
 bone("arrow", NOCK, NOCK + F * .2, "root")
 bpy.ops.object.mode_set(mode="POSE")
 P = rig.pose.bones
 for b in P: b.rotation_mode = "XYZ"
+P["hips"].rotation_mode = "QUATERNION"
 for S, pole in ((".L", rad(-90)), (".R", rad(-90))):
     c = P["forearm" + S].constraints.new("IK"); c.target = rig; c.subtarget = "hand_ik" + S; c.chain_count = 2
     c.pole_target = rig; c.pole_subtarget = "elbow" + S; c.pole_angle = pole
@@ -231,12 +265,12 @@ for n in ("up", "low"):
         v = d.variables.new(); v.name = "y"; v.type = "SINGLE_PROP"; v.targets[0].id = rig; v.targets[0].data_path = 'pose.bones["draw"].location[1]'
         d.expression = f"{sgn}*({k1:.4f}*-y+{k2:.4f}*y*y)"
 
+man = body_mesh().make(rig)
 obs = [arm_mesh(1).make(rig), arm_mesh(-1).make(rig), bow_mesh().make(rig), arrow_mesh().make(rig)]
 
 # ---------------------------------------------------------------- the eye, the cave, the light
 eye = bpy.data.objects.new("eye", None); scene.collection.objects.link(eye); eye.empty_display_size = .05
-eye.rotation_mode = "QUATERNION"
-rig.parent = eye
+eye.parent = rig; eye.parent_type = "BONE"; eye.parent_bone = "view"; eye.location = (0, -.1, 0)
 cam = bpy.data.cameras.new("eye camera"); cam.angle = rad(70); cam.clip_start = .02; cam.clip_end = 60
 co = bpy.data.objects.new("eye camera", cam); scene.collection.objects.link(co); co.parent = eye; co.rotation_euler = (rad(90), 0, 0)
 scene.camera = co
@@ -300,17 +334,38 @@ def fingers(S, f, a, b, t1=0, t2=0):
     key("thumb1" + S, f, rot=(t1, 0, 0)); key("thumb2" + S, f, rot=(t2, 0, 0))
 
 
-def chest(f, yaw, lean=0): key("chest", f, rot=(lean, 0, yaw))
+def turned(name, *r):
+    """a bone's own rotation that comes to this one about the body's axes: r = (degrees, axis) in order"""
+    q = Matrix.Identity(3)
+    for a, ax in r: q = Matrix.Rotation(rad(a), 3, ax) @ q
+    m = P[name].bone.matrix_local.to_3x3()
+    return m.transposed() @ q @ m
 
+
+def turn(f, name, *r):
+    b = P[name]; e = turned(name, *r).to_euler("XYZ", b.rotation_euler); b.rotation_euler = e; b.keyframe_insert("rotation_euler", frame=f)
+
+
+def chest(f, yaw, back=0.0):
+    """the ribs turn, the head stays; `back` draws the right shoulder back and up, and pushes the left one out (0 to 1)"""
+    turn(f, "chest", (yaw, "Z"))
+    turn(f, "shoulder.R", (-10 * back, "Y"), (-26 * back, "Z"))
+    turn(f, "shoulder.L", (-14 * back, "Z"))
+
+
+def elbow_r(f, at): b = P["elbow.R"]; b.location = V(at) - V((.95, -.25, -.55)); b.keyframe_insert("location", frame=f)
 
 IDLE = dict(at=(-.135, .58, -.185), pitch=7, cant=50, yaw=5)
-AIM = dict(at=(.115, .67, -.110), pitch=2, cant=24, yaw=-4)
+AIM = dict(at=(.115, .70, -.110), pitch=2, cant=24, yaw=-4)
+LOW, HIGH = V((.95, -.25, -.55)), V((.60, -.60, .45))        # the pulling elbow: hanging, and up and back in line with the arrow
 mark = lambda n, f: scene.timeline_markers.new(n, frame=f)
 
 # idle: breathing
 mark("idle", 1)
 for f, d in ((1, 0), (20, .005), (40, 0)): bow_at(f, V(IDLE["at"]) + V((0, 0, d)), IDLE["pitch"] - d * 200, IDLE["cant"], IDLE["yaw"], .015)
-chest(1, -18); chest(40, -18)
+chest(1, -18); chest(40, -18); elbow_r(1, LOW); elbow_r(40, LOW)
+for f in (1, 40):
+    for S, a in ((".L", 8), (".R", -8)): turn(f, "thigh" + S, (a, "X")); turn(f, "shin" + S, (0, "X")); turn(f, "foot" + S, (-a, "X"))
 fingers(".L", 1, 72, 78, -10, 0); fingers(".R", 1, 58, 82, -8, 0); fingers(".R", 40, 58, 82, -8, 0)
 hold("hand_ik.R", "on string", 1, 1); hold("arrow", "on string", 1, 1); hold("arrow", "in hand", 1, 0)
 # draw: one long pull, quick at first, then slower and slower and never quite stopping. How far back is how hard it'll go.
@@ -322,15 +377,15 @@ for i in (3, 6, 9, 12, 16, 20, 25, 30, 36, 42, 49, 56, 63):
     u = i / LONG
     pull, up = eased(u, 3.6), eased(u, 8)                       # the bow's up long before the string's back
     bow_at(40 + i, V(IDLE["at"]).lerp(V(AIM["at"]), up), mix(IDLE["pitch"], AIM["pitch"], up), mix(IDLE["cant"], AIM["cant"], up), mix(IDLE["yaw"], AIM["yaw"], up), mix(.015, FULL, pull))
-    chest(40 + i, mix(-18, -62, pull))
-bow_at(110, AIM["at"], AIM["pitch"], AIM["cant"], AIM["yaw"], FULL); chest(110, -62)
+    chest(40 + i, mix(-18, -70, pull), pull); elbow_r(40 + i, LOW.lerp(HIGH, pull))
+bow_at(110, AIM["at"], AIM["pitch"], AIM["cant"], AIM["yaw"], FULL); chest(110, -70, 1); elbow_r(110, HIGH)
 # loose: the fingers open, the string's home in a frame, the bow jumps forward and tips, the hand flies back past the ear
 mark("loose", 110)
-fingers(".R", 109, 58, 82, -8, 0); fingers(".R", 111, 18, 22, 6, 4)
+fingers(".R", 110, 58, 82, -8, 0); fingers(".R", 111, 18, 22, 6, 4)
 key("draw", 111, (0, .025, 0)); key("draw", 112, (0, -.018, 0)); key("draw", 113, (0, .010, 0)); key("draw", 115, (0, -.004, 0)); key("draw", 118, (0, 0, 0))
 bow_at(112, V(AIM["at"]) + V((.004, .035, -.004)), -2, 13, 1.5); bow_at(118, V(AIM["at"]) + V((-.01, .045, -.03)), -15, 20, 0); bow_at(132, (-.10, .57, -.18), -4, 38, 2)
 hold("hand_ik.R", "on string", 110, 1); hold("hand_ik.R", "on string", 111, 0)
-aimR = V(AIM["at"]) + V((.02, -BRACE - FULL - .112, .02))
+aimR = V(AIM["at"]) + V((.02, -BRACE - FULL - .100, .02))
 right_at(110, aimR, 1.5, 14, 2.5); right_at(113, aimR + V((.055, -.075, .015)), 8, 22, -14); right_at(122, aimR + V((.13, -.08, -.05)), 20, 25, -20)
 fingers(".R", 120, 30, 34, 4, 2)
 # the arrow leaves on its own: 26 m/s, until it meets the wall
@@ -364,25 +419,93 @@ right_at(NOCKED - 3, V((-.03, .20, -.24)), 11, 48, 4)
 hold("hand_ik.R", "on string", NOCKED - 3, 0); hold("hand_ik.R", "on string", NOCKED, 1)
 hold("arrow", "in hand", NOCKED, 1); hold("arrow", "in hand", NOCKED + 1, 0); hold("arrow", "on string", NOCKED, 0); hold("arrow", "on string", NOCKED + 1, 1)
 bow_at(NOCKED, IDLE["at"], IDLE["pitch"], IDLE["cant"], IDLE["yaw"], 0); key("draw", NOCKED + 5, (0, -.015, 0))
-chest(HITF + 6, -30); chest(D + 9, -12); chest(NOCKED, -18)
+chest(114, -74, 1.15); elbow_r(116, HIGH); chest(HITF + 6, -30, .2); elbow_r(HITF + 6, LOW); chest(D + 9, -12); chest(NOCKED, -18)
 mark("nocked", NOCKED)
-# roll: down and over the shoulder, coming up facing the way you came. The bow's hugged in.
-ROLL = NOCKED + 22; N = 20
+# the roll: a dive with the arms out, over on the shoulders, up into a crouch, and round as he stands. The body does
+# it and the eye goes along for the ride. Worked out here for every frame, so that whatever's lowest is on the ground.
+ROLL = NOCKED + 22; N = 33
 mark("roll", ROLL)
-bow_at(ROLL, IDLE["at"], IDLE["pitch"], IDLE["cant"], IDLE["yaw"], .015)
-bow_at(ROLL + 5, (.02, .40, -.17), 8, 78, 62, .015); bow_at(ROLL + 14, (.02, .40, -.17), 8, 78, 62, .015); bow_at(ROLL + N + 2, V(IDLE["at"]) + V((0, .02, -.02)), IDLE["pitch"] - 4, IDLE["cant"], IDLE["yaw"], .015)
-bow_at(ROLL + N + 9, IDLE["at"], IDLE["pitch"], IDLE["cant"], IDLE["yaw"], .015)
-sm = lambda x: max(0, min(1, x)) ** 2 * (3 - 2 * max(0, min(1, x)))
-for f in (1, ROLL): eye.location = (0, 0, 0); eye.rotation_quaternion = (1, 0, 0, 0); eye.keyframe_insert("location", frame=f); eye.keyframe_insert("rotation_quaternion", frame=f)
-last = Quaternion((1, 0, 0, 0))
-for i in range(1, N + 1):
-    t = i / N
-    q = Quaternion((1, 0, 0), -math.pi * sm(t)) @ Quaternion((0, 1, 0), math.pi * sm((t - .25) / .75))
-    if q.dot(last) < 0: q.negate()
-    last = q
-    eye.location = (0, .9 * sm(t), -.50 * math.sin(math.pi * min(1, t * 1.02)) ** 1.0 if t < .98 else 0); eye.rotation_quaternion = q
-    eye.keyframe_insert("location", frame=ROLL + i); eye.keyframe_insert("rotation_quaternion", frame=ROLL + i)
 END = ROLL + N + 25
+#     frame: hips over, back curled, head (- is looking up), thigh L, R, knee L, R, foot, metres along, off the ground
+KEYS = {0: (0, 0, 0, 8, -8, 0, 0, 0, 0, 0),
+        4: (34, 26, -30, 85, 45, 85, 75, 25, .12, 0),
+        8: (72, 6, -48, 5, -15, 12, 25, -40, .60, .27),
+        11: (94, 22, -14, 8, -6, 18, 28, -45, 1.02, .05),
+        13: (118, 48, 16, 45, 35, 50, 60, -35, 1.22, 0),
+        16: (160, 80, 36, 100, 90, 100, 105, -25, 1.45, 0),
+        20: (262, 68, 16, 118, 108, 128, 128, -10, 1.80, 0),
+        24: (348, 40, -22, 118, 98, 125, 118, 8, 2.05, 0),
+        27: (384, 26, -45, 100, 78, 108, 100, 28, 2.15, 0),
+        33: (360, 0, 0, 8, -8, 0, 0, 0, 2.15, 0)}
+#     what the hands do, as seen: the bow's grip, its yaw (90: the arrow lies across you, so it never points at the ground), the right hand
+HANDS = {0: (*IDLE["at"], IDLE["pitch"], IDLE["cant"], IDLE["yaw"], .12, .30, -.22), 4: (-.14, .52, -.12, 4, 76, 70, .17, .46, -.14), 8: (-.12, .60, .02, 0, 84, 84, .15, .58, .02),
+         11: (-.15, .48, .04, 0, 84, 86, .17, .44, .06), 13: (-.16, .34, .02, 0, 84, 86, .20, .27, .04), 16: (-.12, .36, -.12, 0, 84, 86, .20, .34, -.16), 22: (-.10, .38, -.20, 0, 80, 84, .20, .34, -.24), 27: (-.12, .44, -.20, 2, 70, 60, .16, .34, -.24),
+         33: (*IDLE["at"], IDLE["pitch"], IDLE["cant"], IDLE["yaw"], .12, .30, -.22)}
+
+
+def smooth(keys, t):
+    """through every key without overshooting (monotone cubic)"""
+    fs = sorted(keys); i = max(0, min(len(fs) - 2, sum(f <= t for f in fs) - 1))
+    out = []
+    for k in range(len(keys[0])):
+        y = [keys[f][k] for f in fs]; d = [(b - a) / (g - f) for a, b, f, g in zip(y, y[1:], fs, fs[1:])]
+        m = [0.0] + [0.0 if a * b <= 0 else 2 * a * b / (a + b) for a, b in zip(d, d[1:])] + [0.0]
+        h = fs[i + 1] - fs[i]; u = (t - fs[i]) / h
+        out.append(y[i] * (1 + 2 * u) * (1 - u) ** 2 + h * m[i] * u * (1 - u) ** 2 + y[i + 1] * u * u * (3 - 2 * u) + h * m[i + 1] * u * u * (u - 1))
+    return out
+
+
+hold("hand_ik.R", "on string", ROLL, 1); hold("hand_ik.R", "on string", ROLL + 3, 0); hold("hand_ik.R", "on string", ROLL + N - 2, 0); hold("hand_ik.R", "on string", ROLL + N + 5, 1)
+fingers(".R", ROLL, 58, 82, -8, 0); fingers(".R", ROLL + 5, 6, 8, 10, 6); fingers(".R", ROLL + 12, 4, 6, 14, 8); fingers(".R", ROLL + 17, 40, 40, 0, 0); fingers(".R", ROLL + N + 4, 58, 82, -8, 0)
+hips = P["hips"]; hm = hips.bone.matrix_local.copy()
+hips.location = (0, 0, 0); hips.rotation_quaternion = (1, 0, 0, 0)
+for f in (1, ROLL): hips.keyframe_insert("location", frame=f); hips.keyframe_insert("rotation_quaternion", frame=f)
+chest(ROLL, -18); chest(ROLL + 5, 0); chest(ROLL + N - 6, 0); chest(ROLL + N, -18)
+step = lambda x: max(0, min(1, x)) ** 2 * (3 - 2 * max(0, min(1, x)))
+world_of = lambda n: rig.matrix_world @ P[n].matrix
+def lowest():
+    dg = bpy.context.evaluated_depsgraph_get(); z = 9
+    for o in [man] + obs[:2]:
+        e = o.evaluated_get(dg); me = e.to_mesh(); z = min(z, min((e.matrix_world @ v.co).z for v in me.vertices)); e.to_mesh_clear()
+    return z
+floor_at = {}
+was = Quaternion((1, 0, 0, 0))
+def place(f, z):
+    hips.location = hm.to_3x3().transposed() @ V((0, KEEP["y"], z)); hips.keyframe_insert("location", frame=f)
+KEEP = {}
+for i in range(N + 1):
+    f = ROLL + i; scene.frame_set(f)
+    over, curl, nod, tl, tr, kl, kr, ft, along, air = smooth(KEYS, i)
+    KEEP["y"] = along
+    round_ = 180 * step((i - 22) / 10)
+    q = turned("hips", (-over, "X"), (round_, "Z")).to_quaternion()
+    if q.dot(was) < 0: q.negate()
+    was = q; hips.rotation_quaternion = q; hips.keyframe_insert("rotation_quaternion", frame=f)
+    turn(f, "spine", (-curl / 2, "X")); turn(f, "torso", (-curl / 2, "X")); turn(f, "head", (-nod, "X"))
+    for S, t, k in ((".L", tl, kl), (".R", tr, kr)): turn(f, "thigh" + S, (t, "X")); turn(f, "shin" + S, (-k, "X")); turn(f, "foot" + S, (ft if i else -t, "X"))
+    h = smooth(HANDS, i)
+    z = KEEP.get("z", 0.0)
+    for go in range(3):                                         # the hands and the height settle each other
+        place(f, z); bpy.context.view_layer.update()
+        eye_m = world_of("view") @ P["view"].bone.matrix_local.inverted()
+        at, rt = V(h[:3]), V(h[6:])
+        # nothing goes under the floor, or further than an arm can reach
+        for which, sh in ((at, "upper_arm.L"), (rt, "upper_arm.R")):
+            w = eye_m @ which; low = FLOOR + (.10 if which is at else .03)
+            if w.z < low: w.z = low
+            s0 = (rig.matrix_world @ P[sh].head); g = (V((-.03, -.088, 0)) if which is at else V((0, 0, 0)))
+            d = w - s0
+            if d.length > .56: w = s0 + d * (.56 / d.length)
+            which[:] = eye_m.inverted() @ w
+        bow_at(f, at, h[3], h[4], h[5], .015)
+        right_at(f, rt, 0, 10, 0)
+        bpy.context.view_layer.update()
+        z += FLOOR + air - lowest()
+    KEEP["z"] = z; floor_at[i] = round(z, 3)
+place(ROLL + N, KEEP["z"])
+hips.keyframe_insert("location", frame=END); hips.keyframe_insert("rotation_quaternion", frame=END)
+bow_at(ROLL + N + 9, IDLE["at"], IDLE["pitch"], IDLE["cant"], IDLE["yaw"], .015)
+print("hips", floor_at)
 mark("end", END)
 
 # the flame: noisier than a candle, streaming back in flight, out when the arrow lands
@@ -407,7 +530,7 @@ for k in ("date", "time", "render_time", "camera", "scene", "filename", "lens", 
 scene.render.use_stamp_frame = scene.render.use_stamp_marker = True; scene.render.stamp_font_size = 16
 # only what you'd pose is on show; the rest is in a hidden group
 ctl, rest = arm.collections.new("controls"), arm.collections.new("the rest")
-for b in arm.bones: (ctl if b.name in ("bow", "draw", "hand_ik.R", "arrow", "chest", "elbow.L", "elbow.R") or b.name[:7] in ("fingers", "thumb1.", "thumb2.") else rest).assign(b)
+for b in arm.bones: (ctl if b.name in ("bow", "draw", "hand_ik.R", "arrow", "hips", "spine", "torso", "chest", "head", "shoulder.L", "shoulder.R", "elbow.L", "elbow.R", "thigh.L", "thigh.R", "shin.L", "shin.R", "foot.L", "foot.R") or b.name[:7] in ("fingers", "thumb1.", "thumb2.") else rest).assign(b)
 rest.is_visible = False
 rig.show_in_front = True; arm.display_type = "STICK"
 bpy.ops.object.mode_set(mode="OBJECT")

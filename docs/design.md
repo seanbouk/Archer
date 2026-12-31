@@ -416,8 +416,10 @@ This leans towards horror: the moment of darkness after each shot is where the f
 - The flame is Christmas Carol's candle, noisier, and nothing else glows.
 - **The draw is one long pull**, quick at first, then slower and slower, never quite stopping: it has to look like power building. No hold, no anchor.
 - The bow sits to the right when drawn, clear of the middle of the screen.
-- The string bends at two points, above and below the fingers, with a short straight stretch behind them.
-- A new arrow is struck on a flint in the bow, like a match (a suggestion, not settled).
+- The string bends at two points, above and below the fingers, and runs through the middle of them, so it never shows over the hand.
+- The whole body is rigged, though the game only draws the arms: the chest and shoulder do the pulling, and the elbow ends up high and in line with the arrow.
+- **The roll is a dive:** arms out, over on the shoulders, up into a crouch, and round to face behind while standing. About 1.1 s and 2.2 m. The arrow lies across the body, so the flame stays off the ground. The eye rides on the head. (The Saturn build still has the old, simpler roll.)
+- A new arrow is struck on a flint in the bow, like a match (agreed).
 
 **Controls.** Modern by default; the pause menu switches to retro. The pad is the second European one (the same as the first Japanese one).
 
