@@ -433,6 +433,13 @@ This leans towards horror: the moment of darkness after each shot is where the f
 - Holding longer shoots further, but not evenly: middle distance has to be quick.
 - Retro has no looking up or down. Arrows leave on a slight upward arc, so power does the aiming.
 
+**Both schemes are built** (`saturn/cave`, 31 Dec 2026; checked by pressing every button in Mednafen, not yet run on the real Saturn).
+- The draw follows the animation's curve: half power in 0.4 s, full in 2.3 s. Arrows leave at 7 m/s for a tap, up to 30 m/s.
+- Looking stops at 65 degrees up or down. The roll takes two thirds of a second, carries you 0.9 m forward and ends level.
+- Turning the camera freely costs about 0.6 ms a frame more than turning it left and right only.
+- Until the arms are ported, an orange block stands in for the hand and slides back as you draw.
+- `saturn/play.py` presses buttons and takes pictures, for testing.
+
 **Words.** *Nock*: the notch in the arrow's tail, and fitting it to the string. *Draw*: pull. *Anchor*: where the hand stops, at the cheek. *Loose*: let go. *Shaft, head, fletching*: the arrow's stick, point and feathers. *Grip, limbs, string*: the bow's handle, its two bending halves, its cord. *Brace*: at rest, strung. *Bracer*: the guard on the bow arm. *Quiver*: holds the arrows. *Cant*: tilting the bow sideways.
 
 ---

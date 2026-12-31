@@ -7,10 +7,12 @@
  * beforehand says which can be seen from this spot, then the view and the dark rule out most of those. Each CPU takes
  * whole cells, so it works in its own cache and they only meet at the end.
  *
- * Up/down walk, left/right turn, L/R sidestep, A or C shoot, B more or fewer pieces, START hides the text.
- * X paints whatever is truly black blue. Y surveys: every 3 m of the cave, four ways, at all four details.
- * Test builds: BLUE, AT=<stop on the tour>, HOLD_YAW=<4096ths>, HOLD_LIGHT=<metres ahead>, BRIGHT=<of 256>, DETAIL=0..3,
- * RELIGHT_AT=<Q10 metres>, AUTO_WALK (goes round the tour by itself), AUTO_SHOOT, NO_HUD, NO_HANDS, SURVEY, ONE_CPU, NO_CULL (draws every cell in the
+ * Modern controls: d-pad looks, Z/B walk, Y/C sidestep, hold R to draw and let go to shoot, L rolls to face behind.
+ * Retro: d-pad walks and turns, L/R sidestep, hold C to draw, B rolls. START pauses, to switch between them and for the
+ * tests: more or fewer pieces, whatever is truly black painted blue, and a survey (every 3 m of the cave, four ways, at
+ * all four details).
+ * Test builds: BLUE, AT=<stop on the tour>, HOLD_YAW=<4096ths>, HOLD_PITCH=<4096ths>, RETRO, HOLD_LIGHT=<metres ahead>, BRIGHT=<of 256>, DETAIL=0..3,
+ * RELIGHT_AT=<Q10 metres>, AUTO_WALK (goes round the tour by itself), AUTO_SHOOT, AUTO_ROLL, AUTO_DRAW, PAUSED, NO_HUD, NO_HANDS, SURVEY, ONE_CPU, NO_CULL (draws every cell in the
  * list: the picture has to be the same), FLOOR_BIAS=<eighths of a metre>, HIGH=<blocks of high work RAM>.
  */
 #include <yaul.h>
@@ -120,8 +122,9 @@ static uint16_t _w_ctrl, _w_pmod, _w_poly, _w_flat, _tex0, _lut0, _grd0;
 static uint32_t _gt[MAX_CMDS][2];       /* a gouraud table a command */
 
 static vec_t _cam, _light, _light_cam, _vel;
-static int32_t _s14, _c14;      /* the camera's heading, Q28 */
+static int32_t _view[3][3];     /* the camera's right, up and forward, Q28 */
 static uint32_t _bright;        /* the flame, Q8 */
+static int32_t _pull;           /* how far the bow's drawn, Q8 */
 static uint32_t _detail = DETAIL;
 
 static volatile uint32_t _vblanks;
@@ -131,6 +134,67 @@ static volatile bool _drawn;
 static inline int32_t _mulhi(int32_t a, int32_t b) { return (int32_t)(((int64_t)a * b) >> 32); }
 static inline int32_t _sin(int32_t a) { return cv_sin[a & 4095]; }
 static inline int32_t _cos(int32_t a) { return cv_sin[(a & 4095) + 1024]; }
+
+/* a direction or an offset, as the camera sees it: along its right (0), up (1) or forward (2) */
+static inline __always_inline int32_t
+_seen_as(uint32_t axis, int32_t x, int32_t y, int32_t z)
+{
+    const int32_t * const a = _view[axis];
+    return _mulhi(x << 4, a[0]) + _mulhi(y << 4, a[1]) + _mulhi(z << 4, a[2]);
+}
+
+/* All three at once, for every corner drawn, less where the camera is (`from`). 16 bits by 16, multiplied and added up
+ * straight from memory, which is as quick as turning alone used to be. Exact until the last step, so a corner two chunks
+ * share comes out the same from both. Good for corners within 32 m of their chunk's middle. */
+typedef struct { int32_t whole[3], part[3]; } from_t;
+static int16_t _view16[9];      /* _view, Q14 */
+
+static inline __always_inline void
+_to_view(vec_t *o, const int16_t *p, const from_t *from)
+{
+    const int16_t *m = _view16;
+    int32_t a, b, c;
+    #define ROW3(r) "clrmac\n\tmac.w @%[p]+,@%[m]+\n\tmac.w @%[p]+,@%[m]+\n\tmac.w @%[p]+,@%[m]+\n\tadd #-6,%[p]\n\tsts macl,%[" #r "]\n\t"
+    __asm__ (ROW3(a) ROW3(b) ROW3(c)
+             : [a] "=&r" (a), [b] "=&r" (b), [c] "=&r" (c), [m] "+&r" (m), [p] "+&r" (p)
+             : "m" (*(const int16_t (*)[3])p), "m" (_view16) : "mach", "macl");
+    #define WHOLE(v, i) ((int16_t)((uint32_t)((v + from->part[i]) << 2) >> 16) + from->whole[i])
+    o->x = WHOLE(a, 0); o->y = WHOLE(b, 1); o->z = WHOLE(c, 2);
+}
+
+static inline from_t
+_from(const vec_t *cam)
+{
+    from_t f;
+    for (uint32_t i = 0; i < 3; i++) {
+        const int16_t * const m = &_view16[i * 3];
+        const int64_t t = -((int64_t)cam->x * m[0] + (int64_t)cam->y * m[1] + (int64_t)cam->z * m[2]);
+        f.whole[i] = (int32_t)(t >> 14); f.part[i] = (int32_t)t & 16383;
+    }
+    return f;
+}
+
+/* ... and back: right, up and forward of the camera, in the cave */
+static inline vec_t
+_from_view(int32_t r, int32_t u, int32_t f)
+{
+    #define BACK(i) (_mulhi(r << 4, _view[0][i]) + _mulhi(u << 4, _view[1][i]) + _mulhi(f << 4, _view[2][i]))
+    return (vec_t){ BACK(0), BACK(1), BACK(2) };
+}
+
+/* Point the camera: turn, then look up, then tip sideways (4096ths). */
+static void
+_view_set(int32_t yaw, int32_t pitch, int32_t roll)
+{
+    const int32_t s = _sin(yaw), c = _cos(yaw), sp = _sin(pitch), cp = _cos(pitch), sr = _sin(roll), cr = _cos(roll);     /* Q14 */
+    const int32_t right[3] = { c << 14, 0, -s << 14 }, up[3] = { -s * sp, cp << 14, -c * sp };
+    _view[2][0] = s * cp; _view[2][1] = sp << 14; _view[2][2] = c * cp;
+    for (uint32_t i = 0; i < 3; i++) {
+        _view[0][i] = (right[i] >> 14) * cr + (up[i] >> 14) * sr;
+        _view[1][i] = (up[i] >> 14) * cr - (right[i] >> 14) * sr;
+    }
+    for (uint32_t i = 0; i < 9; i++) _view16[i] = (int16_t)((_view[i / 3][i % 3] + 8192) >> 14);
+}
 
 static void
 _vblank_out(void *work __unused)
@@ -266,12 +330,12 @@ _choose(void)
         uint32_t dark = 0, fresh = _stamp, cost = 2;
 #ifndef NO_CULL
         const int32_t x = c->x + h->ix->org[0] - _cam.x, y = c->y + h->ix->org[1] - _cam.y, z = c->z + h->ix->org[2] - _cam.z, r = c->r;
-        const int32_t vz = _mulhi(x << 4, _s14) + _mulhi(z << 4, _c14);
+        const int32_t vz = _seen_as(2, x, y, z);
         if (vz + r < NEAR_Z) continue;
-        const int32_t vx = _mulhi(x << 4, _c14) - _mulhi(z << 4, _s14);
+        const int32_t vx = _seen_as(0, x, y, z), vy = _seen_as(1, x, y, z);
         /* outside a side of the view: 1.225 and 1.105 are how far the slanted planes stretch r */
         if ((((vx < 0 ? -vx : vx) - (r * 1255 >> 10)) << 10) > (vz + r) * EDGE_X && (((vx < 0 ? -vx : vx) << 10) - vz * EDGE_X) > r * 1255) continue;
-        if ((((y < 0 ? -y : y) << 10) - vz * EDGE_Y) > r * 1132) continue;
+        if ((((vy < 0 ? -vy : vy) << 10) - vz * EDGE_Y) > r * 1132) continue;
         const int32_t lx = (c->x + h->ix->org[0] - _light.x) >> 4, ly = (c->y + h->ix->org[1] - _light.y) >> 4, lz = (c->z + h->ix->org[2] - _light.z) >> 4;
         const int32_t far = (DARK_AT + r) >> 4, some = (RELIGHT_AT + r) >> 4, d2 = lx * lx + ly * ly + lz * lz;
         if (_glow[b][w & 31] < FAINT && d2 > far * far) {
@@ -370,11 +434,12 @@ _split(half_t *h, const chunk_t *ch, uint32_t q, const vert_t *V, const uint8_t 
     }
     uint8_t (* const lg)[5] = h->lg;
     const uint16_t * const k = &ch->corner[q * 4];
+    static const from_t none = { { 0, 0, 0 }, { 0, 0, 0 } };
     vec_t cn[4];
     int32_t cb[4];
     for (uint32_t i = 0; i < 4; i++) {
         const int16_t *w = &ch->snrm[k[i] * 3];
-        cn[i] = (vec_t){ _mulhi(w[0] << 4, _c14) - _mulhi(w[2] << 4, _s14), w[1], _mulhi(w[0] << 4, _s14) + _mulhi(w[2] << 4, _c14) };
+        _to_view(&cn[i], w, &none);
         cb[i] = (int32_t)_bounce(&ch->snear[k[i] * 4]);
     }
     for (int32_t v = 0; v <= n; v++)
@@ -420,11 +485,14 @@ _build(uint32_t odd)
     h->quads = h->dark = 0;
     const int32_t z4 = _split_z[_detail][0], z2 = _split_z[_detail][1];
 
+    const chunk_t *had = NULL;                          /* a chunk's cells come together */
+    vec_t cam = { 0, 0, 0 }, light = cam;
+    from_t from = { { 0, 0, 0 }, { 0, 0, 0 } };
     for (uint32_t s = 0; s < _nseen; s++) {
         if (_seen[s].cpu != odd) continue;
         const chunk_t * const ch = &_chunk[_seen[s].block];
         const cell_t * const cl = (const cell_t *)ch->cell + _seen[s].cell;
-        const vec_t cam = _local(ch, &_cam), light = _local(ch, &_light);
+        if (ch != had) { had = ch; cam = _local(ch, &_cam); light = _local(ch, &_light); from = _from(&cam); }
         vert_t * const V = h->v;
         /* which quads face you, then the corners those use, into camera space */
         uint8_t used[256] __aligned(4), front[CELL_QUADS];
@@ -441,10 +509,7 @@ _build(uint32_t odd)
         const int16_t *p = &ch->vert[cl->v0 * 3];
         for (uint32_t i = 0; i < cl->vn; i++, p += 3) {
             if (!used[i]) continue;
-            const int32_t dx = (p[0] - cam.x) << 4, dz = (p[2] - cam.z) << 4;
-            V[i].x = _mulhi(dx, _c14) - _mulhi(dz, _s14);
-            V[i].y = p[1] - cam.y;
-            V[i].z = _mulhi(dx, _s14) + _mulhi(dz, _c14);
+            _to_view((vec_t *)&V[i], p, &from);
             _vert_finish(&V[i]);
         }
         for (const uint8_t *next = front; left > 0; left--) {
@@ -627,9 +692,10 @@ _finish(void)
             _rgb_quad(v, k);
         }
     }
-    static const int16_vec2_t hand[4] = {
-        INT16_VEC2_INITIALIZER(236, 176), INT16_VEC2_INITIALIZER(284, 164),
-        INT16_VEC2_INITIALIZER(319, 223), INT16_VEC2_INITIALIZER(224, 223)
+    const int16_t in = (int16_t)(_pull * 40 >> 8), dn = (int16_t)(_pull * 24 >> 8);      /* it goes back as you draw */
+    const int16_vec2_t hand[4] = {
+        INT16_VEC2_INITIALIZER((int16_t)(216 + in), (int16_t)(176 + dn)), INT16_VEC2_INITIALIZER((int16_t)(264 + in), (int16_t)(164 + dn)),
+        INT16_VEC2_INITIALIZER(319, 223), INT16_VEC2_INITIALIZER((int16_t)(204 + in), 223)
     };
     _rgb_quad(hand, 2);
 #endif
@@ -719,6 +785,44 @@ _video_init(void)
 /* ------------------------------------------------------------------ the arrow */
 
 enum { HELD, FLYING, OUT, LIGHTING };
+
+/* The draw: quick at first, then slower and slower (the same curve as the animation: 1 - e^-3.6t). In 1/60 s. */
+#define DRAW_TIME 140
+#define SLOWEST 119             /* 7 m/s for a tap, and 30 at full draw (Q10 a sixtieth) */
+#define FASTEST 512
+static int32_t
+_drawn_to(int32_t t)
+{
+    static const int16_t e[17] = { 0, 53, 95, 129, 156, 178, 195, 209, 220, 228, 235, 241, 246, 249, 252, 254, 256 };
+    const int32_t x = t * 4096 / DRAW_TIME, i = x >> 8;
+    return i >= 16 ? 256 : e[i] + ((e[i + 1] - e[i]) * (x & 255) >> 8);
+}
+
+/* ------------------------------------------------------------------ the controls */
+
+#define ROLL_TIME 40            /* over and round, to face behind */
+#define LOOK_MOST 740           /* 65 degrees up or down */
+
+typedef struct { uint16_t walk, back, left, right, up, down, turn_l, turn_r, draw, roll; const char *help; } scheme_t;
+#define D(b) PERIPHERAL_DIGITAL_##b
+static const scheme_t _scheme[2] = {
+    { D(Z), D(B), D(Y), D(C), D(UP), D(DOWN), D(LEFT), D(RIGHT), D(R), D(L),
+      "   D-pad   look\n   Z B     walk forward, back\n   Y C     step left, right\n   R       draw, let go to shoot\n   L       roll to face behind\n" },
+    { D(UP), D(DOWN), D(L), D(R), 0, 0, D(LEFT), D(RIGHT), D(C), D(B),
+      "   D-pad   walk and turn\n   L R     step left, right\n   C       draw, let go to shoot\n   B       roll to face behind\n" }
+};
+
+static void
+_menu_show(uint32_t at, uint32_t retro, bool hud, bool blue)
+{
+    #define ROW(i) (at == (i) ? '>' : ' ')
+    dbgio_printf("\x1b[H\x1b[2J\n\n   PAUSED\n\n %c controls  %s\n\n", ROW(0), retro ? "RETRO" : "MODERN");
+    dbgio_printf("%s", _scheme[retro].help);
+    dbgio_printf("\n %c text      %s\n %c detail    %lu\n %c black     %s\n %c survey\n\n   left and right change it\n   START to go back\n",
+                 ROW(1), hud ? "ON" : "OFF", ROW(2), _detail, ROW(3), blue ? "BLUE" : "BLACK", ROW(4));
+    dbgio_flush();
+    vdp2_sync();
+}
 
 /* ------------------------------------------------------------------ chunks coming and going */
 
@@ -851,14 +955,22 @@ main(void)
 
     smpc_peripheral_digital_t pad;
     memset(&pad, 0, sizeof(pad));
-    int32_t yaw = CV_START_YAW, state = HELD, fade = 256;
+    int32_t yaw = CV_START_YAW, pitch = 0, rolling = 0, roll_yaw = 0, drawing = -1, state = HELD, fade = 256;
     cv_walker me = { { CV_START_X, CV_START_Y, CV_START_Z }, 0, true };
     int32_t eye_y = me.p.y;
     bool here = false;                                  /* false: waiting for the disc before anything can be shown */
     uint32_t last = _vblanks, t0 = last, s0 = 0, frames = 0;
     uint32_t t_move = 0, t_wait = 0, t_build = 0, t_vdp1 = 0, quads = 0;
     uint16_t was = 0;
-    bool hud = true, table = false;
+    bool hud = true, table = false, paused = false;
+    uint32_t item = 0, retro = 0;
+#ifdef RETRO
+    retro = 1;
+#endif
+#ifdef PAUSED
+    paused = true;
+    _menu_show(0, retro, true, blue);
+#endif
     int32_t sv = -1, keep_yaw = 0;
     vec_t keep_p = me.p;
     uint32_t keep_goal = 0, waiting = 0, most_missing = 0, missing_frames = 0;
@@ -893,34 +1005,75 @@ main(void)
         if (dt < 1) dt = 1;
         if (dt > 6) dt = 6;
 
-        int32_t fwd = 0, side = 0;                              /* 3 m/s, and 2.4 sideways */
-        if (b & PERIPHERAL_DIGITAL_UP) fwd += 51;
-        if (b & PERIPHERAL_DIGITAL_DOWN) fwd -= 40;
-        if (b & PERIPHERAL_DIGITAL_L) side -= 40;
-        if (b & PERIPHERAL_DIGITAL_R) side += 40;
-        if (b & PERIPHERAL_DIGITAL_LEFT) yaw -= 22 * dt;
-        if (b & PERIPHERAL_DIGITAL_RIGHT) yaw += 22 * dt;
-        if (hit & PERIPHERAL_DIGITAL_B) _detail = (_detail + 1) & 3;
-        if (hit & PERIPHERAL_DIGITAL_X) { blue = !blue; _colours_set(blue); }
-        if (hit & PERIPHERAL_DIGITAL_START) {
-            hud = !hud;
-            if (!hud) { dbgio_printf("\x1b[H\x1b[2J"); dbgio_flush(); vdp2_sync(); }
+        if ((hit & D(START)) && sv < 0 && !table) {
+            paused = !paused;
+            item = 0;
+            drawing = -1;                                       /* or it would go off when you came back */
+            if (paused) _menu_show(item, retro, hud, blue);
+            else { dbgio_printf("\x1b[H\x1b[2J"); dbgio_flush(); vdp2_sync(); }
+        } else if (paused && hit) {
+            const bool on = (hit & (D(LEFT) | D(RIGHT) | D(A) | D(C))) != 0;
+            if (hit & D(UP)) item = (item + 4) % 5;
+            if (hit & D(DOWN)) item = (item + 1) % 5;
+            if (on && item == 0) { retro ^= 1; pitch = 0; }
+            if (on && item == 1) hud = !hud;
+            if (on && item == 2) _detail = (_detail + (hit & D(LEFT) ? 3 : 1)) & 3;
+            if (on && item == 3) { blue = !blue; _colours_set(blue); }
+            if (on && item == 4 && state == HELD && !rolling) {
+                paused = false;
+                sv = 0; keep_p = me.p; keep_yaw = yaw; keep_detail = _detail; keep_goal = _goal;
+                dbgio_printf("\x1b[H\x1b[2J"); dbgio_flush(); vdp2_sync();
+            } else _menu_show(item, retro, hud, blue);
         }
-        bool shoot = (hit & (PERIPHERAL_DIGITAL_A | PERIPHERAL_DIGITAL_C)) != 0;
-#ifdef AUTO_SHOOT
-        shoot = true;
+        if (paused) dt = 0;
+
+        const scheme_t * const k = &_scheme[retro];
+        int32_t fwd = 0, side = 0;                              /* 3 m/s, and 2.4 sideways */
+        bool shoot = false;
+        if (!paused) {
+            if (b & k->walk) fwd += 51;
+            if (b & k->back) fwd -= 40;
+            if (b & k->left) side -= 40;
+            if (b & k->right) side += 40;
+            if (!rolling) {
+                if (b & k->turn_l) yaw -= 22 * dt;
+                if (b & k->turn_r) yaw += 22 * dt;
+                if (b & k->up) pitch += 14 * dt;
+                if (b & k->down) pitch -= 14 * dt;
+                if (pitch > LOOK_MOST) pitch = LOOK_MOST;
+                if (pitch < -LOOK_MOST) pitch = -LOOK_MOST;
+            }
+            bool roll = (hit & k->roll) != 0, pull = (b & k->draw) != 0;
+#ifdef AUTO_ROLL
+            roll = true;
 #endif
+#ifdef AUTO_DRAW
+            pull = true;
+#endif
+#ifdef AUTO_SHOOT
+            pull = drawing < DRAW_TIME;
+#endif
+            if (roll && here && !rolling && !me.falling) { rolling = 1; roll_yaw = yaw; drawing = -1; }
+            if (state == HELD && !rolling) {
+                if (pull) drawing = drawing < 0 ? 0 : drawing + dt;
+                else if (drawing >= 0) shoot = true;
+            }
+        }
+        _pull = drawing < 0 ? 0 : _drawn_to(drawing);
 #ifdef HOLD_YAW
         yaw = HOLD_YAW;
 #endif
+#ifdef HOLD_PITCH
+        pitch = HOLD_PITCH;
+#endif
         if (table && hit) table = false;
-        if (sv < 0 && (hit & PERIPHERAL_DIGITAL_Y) && state == HELD) { sv = 0; keep_p = me.p; keep_yaw = yaw; keep_detail = _detail; keep_goal = _goal; }
         if (sv >= 0) {                                          /* each stop, four ways, at each detail */
             const uint32_t stop = (uint32_t)sv / 16;
             if (sv % 16 == 0 && _goal != cv_tour_chunk[stop]) { _goal = cv_tour_chunk[stop]; here = false; }
             me = (cv_walker){ STOP(stop), 0, true };
             yaw = ((sv >> 2) & 3) * 1024 + 300;
             _detail = (uint32_t)sv & 3;
+            pitch = 0; drawing = -1; _pull = 0;
             shoot = false;
             fwd = side = 0;
         }
@@ -958,29 +1111,44 @@ main(void)
         }
 
         const uint16_t f0 = cpu_frt_count_get();
+        /* the roll: head over heels, and round on the way, ending level */
+        int32_t tip = pitch, lean = 0, dip = 0;
+        if (rolling) {
+            rolling += dt;
+            if (rolling > ROLL_TIME) { rolling = 0; yaw = roll_yaw + 2048; pitch = tip = 0; }
+            else {
+                #define EASE(t) ((t) <= 0 ? 0 : (((t) * (t) >> 8) * (768 - 2 * (t))) >> 8)     /* Q8 */
+                const int32_t t = rolling * 256 / ROLL_TIME, over = EASE(t), round = EASE((t - 64) * 4 / 3);
+                tip = (pitch * (256 - over) - 2048 * over) >> 8;
+                lean = 8 * round;
+                dip = _sin(t * 8) >> 5;                         /* half a metre */
+                fwd = 23; side = 0;
+            }
+        }
         const int32_t s = _sin(yaw), c = _cos(yaw);
-        _s14 = s << 14;
-        _c14 = c << 14;
+        _view_set(yaw, tip, lean);
         if (sv < 0)
             for (int32_t i = 0; i < dt; i++) cv_walk(&_world, &me, (s * fwd + c * side) >> 14, (c * fwd - s * side) >> 14);
         const vec_t hip = { me.p.x, me.p.y + 768, me.p.z };
         const uint32_t in = cv_find(&_world, hip, &_world.spot);
         if (in != _world.here) { _world.here = in; _goal = (uint32_t)(_chunk[in].ix - cv_chunk); }
         eye_y = me.falling ? me.p.y : eye_y + (me.p.y - eye_y) / 2;     /* knees */
-        _cam = (vec_t){ me.p.x, eye_y + EYE, me.p.z };
+        _cam = (vec_t){ me.p.x, eye_y + EYE - dip, me.p.z };
 
         if (state == HELD || state == LIGHTING) {               /* 0.35 right, 0.25 down, 0.5 forward */
-            _light.x = _cam.x + ((c * 358 + s * 512) >> 14);
-            _light.y = _cam.y - 256;
-            _light.z = _cam.z + ((c * 512 - s * 358) >> 14);
+            const vec_t o = _from_view(358, -256, 512 - (_pull * 200 >> 8));       /* and back as you draw */
+            _light = (vec_t){ _cam.x + o.x, _cam.y + o.y, _cam.z + o.z };
             for (uint32_t i = 0; i < 3 && cv_dist(&_world, _light) < 200; i++) {    /* not into the wall you're up against */
                 _light.x = (_light.x + _cam.x) / 2;
+                _light.y = (_light.y + _cam.y) / 2;
                 _light.z = (_light.z + _cam.z) / 2;
             }
         }
-        if (state == HELD && shoot) {                           /* 26 m/s */
+        if (state == HELD && shoot) {                           /* it leaves from the bow, for where you're looking 15 m off */
             state = FLYING;
-            _vel.x = (s * 444) >> 14; _vel.y = 10; _vel.z = (c * 444) >> 14;
+            const int32_t v = SLOWEST + ((FASTEST - SLOWEST) * _pull >> 8);
+            _vel = _from_view(-v * 6 / 256, v * (retro ? 30 : 6) / 256, v);         /* retro can't look up: 5 degrees of arc */
+            drawing = -1; _pull = 0;
         } else if (state == FLYING) {
             for (int32_t i = 0; i < dt * 2 && state == FLYING; i++) {
                 const vec_t n = { _light.x + _vel.x / 2, _light.y + _vel.y / 2, _light.z + _vel.z / 2 };
@@ -1005,10 +1173,8 @@ main(void)
 #ifdef HOLD_LIGHT        /* a flying arrow, stopped */
         _light = (vec_t){ _cam.x + ((s * (HOLD_LIGHT * 1024 / 16)) >> 10), _cam.y, _cam.z + ((c * (HOLD_LIGHT * 1024 / 16)) >> 10) };
 #endif
-        const int32_t lx = (_light.x - _cam.x) << 4, lz = (_light.z - _cam.z) << 4;
-        _light_cam.x = _mulhi(lx, _c14) - _mulhi(lz, _s14);
-        _light_cam.y = _light.y - _cam.y;
-        _light_cam.z = _mulhi(lx, _s14) + _mulhi(lz, _c14);
+        const vec_t to = { _light.x - _cam.x, _light.y - _cam.y, _light.z - _cam.z };
+        _light_cam = (vec_t){ _seen_as(0, to.x, to.y, to.z), _seen_as(1, to.x, to.y, to.z), _seen_as(2, to.x, to.y, to.z) };
 
         const uint32_t missing = _choose();
         if (missing) missing_frames++;
@@ -1075,11 +1241,11 @@ main(void)
             /* tenths of a millisecond a frame: 1 tick = 4.77 us */
             #define MS10(t) ((t) * 477 / (frames * 10000))
             const uint32_t wt = MS10(t_wait), l = MS10(t_move), bu = MS10(t_build), v = MS10(t_vdp1);
-            if (hud && !table) {
-                dbgio_printf("\x1b[H\x1b[2J%lu fps  %lu quads  detail %lu (B)\n"
+            if (hud && !table && !paused) {
+                dbgio_printf("\x1b[H\x1b[2J%lu fps  %lu quads  detail %lu\n"
                              "draw %lu.%lu ms  cpu %lu.%lu (wait %lu.%lu)\n"
-                             "bounce %lu/s  cells %lu  X black=%s\n"
-                             "%s%s  late %lu (%lu)" WHERE "\n",
+                             "bounce %lu/s  cells %lu  black=%s\n"
+                             "%s%s  late %lu (%lu)" WHERE "\nSTART: pause, controls\n",
                              (frames * 60 + el / 2) / el, quads, _detail, v / 10, v % 10, (l + bu) / 10, (l + bu) % 10, wt / 10, wt % 10,
                              (sw - s0) * 60 / el, _nseen, blue ? "BLUE" : "BLACK",
                              _chunk[_world.here].ix->name, waiting ? "  reading" : "", missing_frames, most_missing WHERE_IS);
