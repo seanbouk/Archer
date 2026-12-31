@@ -27,7 +27,8 @@ BOW = V((0, 0.5, -0.21))        # the grip, in the rest pose
 BRACE, HALF, REST = 0.15, 0.50, 0.03        # string to grip at rest; half the string; the arrow's height over the hand
 NOCK = BOW + V((0, -BRACE, REST))
 ARROW = 0.70
-FULL = 0.29                     # how far the string is pulled at full draw
+FULL = 0.285                    # how far the string is pulled at full draw
+HOOK, HOOK_AT = 0.036, -0.012         # the string bends above the top finger and below the bottom one: half the gap, and its middle from the nock
 GRIP_R = V((0.020, -0.112, -0.012))         # wrist from the nock, fingers hooked round the string
 GRIP_L = V((-0.030, -0.088, -0.012))        # and from the bow's grip
 
@@ -118,7 +119,8 @@ def bow_mesh():
     for s, n in ((1, "up"), (-1, "low")):
         m.loft([R(s * .06, 0, .020, .013, {"bow": 1}), R(s * .17, -.004, .024, .010, {f"limb_{n}1": 1}), R(s * .32, -.045, .019, .008, {f"limb_{n}1": .5, f"limb_{n}2": .5}), R(s * (HALF + .015), -BRACE - .004, .009, .007, {f"limb_{n}2": 1})], "wood", (False, True))
         c = lambda z, w: m.ring(BOW + V((0, -BRACE, z)), X * .0022, V((0, .0022, 0)), 4, w)
-        m.loft([c(s * HALF, {f"string_{n}": 1}), c(REST, {"draw": 1})], "string")
+        m.loft([c(s * HALF, {f"string_{n}": 1}), c(REST + HOOK_AT + s * HOOK, {"draw": 1})], "string")
+    m.loft([c(REST + HOOK_AT + HOOK, {"draw": 1}), c(REST + HOOK_AT - HOOK, {"draw": 1})], "string")       # and the stretch the fingers hold
     f = m.ring(BOW + V((.018, 0, .075)), V((.006, 0, 0)), V((0, .012, 0)), 4, {"bow": 1}); g = m.ring(BOW + V((.018, 0, .115)), V((.006, 0, 0)), V((0, .010, 0)), 4, {"bow": 1})
     m.loft([f, g], "iron", (True, True))
     return m
@@ -167,14 +169,16 @@ for s, S in ((1, ".R"), (-1, ".L")):
     bone("fingers2" + S, p(FINGER), p(TIP), "fingers1" + S)
     bone("thumb1" + S, p(WRIST + .022, -.006, .026), p(WRIST + .050, -.012, .048), "hand" + S, V((s, 0, 0)))
     bone("thumb2" + S, p(WRIST + .050, -.012, .048), p(WRIST + .083, -.014, .058), "thumb1" + S, V((s, 0, 0)))
-    e = V((.85, -.45, -.30)) if s > 0 else V((-.55, .10, -.75))      # the pulling elbow's high and behind; the bow arm's hangs
-    bone("elbow" + S, e, e + F * .06, "chest", deform=False)
+    # the bow arm's elbow hangs; the pulling one stays out to the right as you turn, or it swings past your face
+    e = V((.95, -.25, -.55)) if s > 0 else V((-.55, .10, -.75))
+    bone("elbow" + S, e, e + F * .06, "root" if s > 0 else "chest", deform=False)
 bone("bow", BOW, BOW + F * .12, "root")
 bone("draw", NOCK, NOCK + F * .05, "bow")
+for s, n in ((1, "up"), (-1, "low")): bone(f"hook_{n}", NOCK + V((0, 0, HOOK_AT + s * HOOK)), NOCK + V((0, .02, HOOK_AT + s * HOOK)), "draw", deform=False)
 for s, n in ((1, "up"), (-1, "low")):
     a, b, c = BOW + V((0, 0, s * .06)), BOW + V((0, -.045, s * .32)), BOW + V((0, -BRACE, s * HALF))
     bone(f"limb_{n}1", a, b, "bow", V((0, -1, 0))); bone(f"limb_{n}2", b, c, f"limb_{n}1", V((0, -1, 0)))
-    bone(f"string_{n}", c, NOCK, f"limb_{n}2", F)
+    bone(f"string_{n}", c, NOCK + V((0, 0, HOOK_AT + s * HOOK)), f"limb_{n}2", F)
 bone("hand_ik.L", BOW + GRIP_L, BOW + GRIP_L + F * .06, "bow", deform=False)
 bone("grip.R", NOCK + GRIP_R, NOCK + GRIP_R + F * .03, "draw", deform=False)
 bone("hand_ik.R", NOCK + GRIP_R, NOCK + GRIP_R + F * .06, "root", deform=False)
@@ -193,7 +197,7 @@ c = P["hand_ik.R"].constraints.new("COPY_TRANSFORMS"); c.name = "on string"; c.t
 for n, t in (("on string", "arrow_on_string"), ("in hand", "arrow_in_hand")):
     c = P["arrow"].constraints.new("COPY_TRANSFORMS"); c.name = n; c.target = rig; c.subtarget = t
 for n in ("up", "low"):
-    c = P[f"string_{n}"].constraints.new("STRETCH_TO"); c.target = rig; c.subtarget = "draw"; c.volume = "NO_VOLUME"; c.rest_length = (V((0, 0, HALF - REST)).length if n == "up" else HALF + REST)
+    c = P[f"string_{n}"].constraints.new("STRETCH_TO"); c.target = rig; c.subtarget = f"hook_{n}"; c.volume = "NO_VOLUME"; c.rest_length = arm.bones[f"string_{n}"].length
 
 
 # the limbs bend just enough to keep the string its own length: found here, then a driver
@@ -208,7 +212,7 @@ def bend(d):
     lo, hi = 0.0, 1.2
     for _ in range(40):
         t = (lo + hi) / 2
-        if (tip(t) - V((-BRACE - d, 0))).length > HALF: lo = t
+        if (tip(t) - V((-BRACE - d, HOOK))).length > HALF - HOOK: lo = t
         else: hi = t
     return lo
 
@@ -300,7 +304,7 @@ def chest(f, yaw, lean=0): key("chest", f, rot=(lean, 0, yaw))
 
 
 IDLE = dict(at=(-.135, .58, -.185), pitch=7, cant=50, yaw=5)
-AIM = dict(at=(-.01, .67, -.095), pitch=1, cant=16, yaw=3)
+AIM = dict(at=(.115, .67, -.110), pitch=2, cant=24, yaw=-4)
 mark = lambda n, f: scene.timeline_markers.new(n, frame=f)
 
 # idle: breathing
@@ -309,19 +313,17 @@ for f, d in ((1, 0), (20, .005), (40, 0)): bow_at(f, V(IDLE["at"]) + V((0, 0, d)
 chest(1, -18); chest(40, -18)
 fingers(".L", 1, 72, 78, -10, 0); fingers(".R", 1, 58, 82, -8, 0); fingers(".R", 40, 58, 82, -8, 0)
 hold("hand_ik.R", "on string", 1, 1); hold("arrow", "on string", 1, 1); hold("arrow", "in hand", 1, 0)
-# draw: the bow comes up and square as the string comes back; most of the pull is early, the last of it slow
+# draw: one long pull, quick at first, then slower and slower and never quite stopping. How far back is how hard it'll go.
 mark("draw", 40)
-bow_at(47, (-.06, .62, -.135), 5, 32, 4, .11)
-bow_at(54, V(AIM["at"]) + V((0, .01, .008)), 2, 17, 3, .23)
-bow_at(64, AIM["at"], AIM["pitch"], AIM["cant"], AIM["yaw"], FULL)
-chest(54, -52, 0); chest(64, -58, 0)
-# hold: a tremble that grows
-mark("hold", 64)
-rnd = random.Random(4)
-for f in range(67, 110, 3):
-    k = .0006 + .0022 * (f - 64) / 46
-    bow_at(f, V(AIM["at"]) + V((rnd.uniform(-k, k), 0, rnd.uniform(-k, k))), AIM["pitch"] + rnd.uniform(-k, k) * 120, AIM["cant"] + rnd.uniform(-k, k) * 200, AIM["yaw"] + rnd.uniform(-k, k) * 120, FULL + rnd.uniform(-k, k))
-bow_at(110, AIM["at"], AIM["pitch"], AIM["cant"], AIM["yaw"], FULL); chest(110, -58)
+LONG = 70
+eased = lambda u, k: (1 - math.exp(-k * u)) / (1 - math.exp(-k))
+mix = lambda a, b, t: a + (b - a) * t
+for i in (3, 6, 9, 12, 16, 20, 25, 30, 36, 42, 49, 56, 63):
+    u = i / LONG
+    pull, up = eased(u, 3.6), eased(u, 8)                       # the bow's up long before the string's back
+    bow_at(40 + i, V(IDLE["at"]).lerp(V(AIM["at"]), up), mix(IDLE["pitch"], AIM["pitch"], up), mix(IDLE["cant"], AIM["cant"], up), mix(IDLE["yaw"], AIM["yaw"], up), mix(.015, FULL, pull))
+    chest(40 + i, mix(-18, -62, pull))
+bow_at(110, AIM["at"], AIM["pitch"], AIM["cant"], AIM["yaw"], FULL); chest(110, -62)
 # loose: the fingers open, the string's home in a frame, the bow jumps forward and tips, the hand flies back past the ear
 mark("loose", 110)
 fingers(".R", 109, 58, 82, -8, 0); fingers(".R", 111, 18, 22, 6, 4)
@@ -392,7 +394,7 @@ for f in range(1, END + 1):
     elif STRIKE <= f < STRIKE + 9: k *= (1.5, .25, .15, .3, .45, .6, .75, .9, 1.0)[f - STRIKE]
     li.energy = 30 * max(0, k); li.keyframe_insert("energy", frame=f)
     gone = max(0, f - 111) * 26 / 30 if f < HITF else 0
-    fi.energy = 5 * max(0, k) / (1 + (gone / 2.0) ** 2); fi.keyframe_insert("energy", frame=f)
+    fi.energy = 3.5 * max(0, k) / (1 + (gone / 2.0) ** 2); fi.keyframe_insert("energy", frame=f)
     s = 0.001 if k <= 0 else max(.25, .7 + .3 * k)
     flame.scale = (s * (1 + rnd.uniform(-.12, .12)), s, s * (1 + rnd.uniform(-.15, .3))) if k > 0 else (s, s, s); flame.keyframe_insert("scale", frame=f)
 

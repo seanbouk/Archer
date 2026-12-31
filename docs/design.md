@@ -414,6 +414,9 @@ This leans towards horror: the moment of darkness after each shot is where the f
 - IK arms. The bow hand follows the bow, the string hand follows the string, and the limbs bend by how far it's drawn.
 - **When the cave goes black, so do the hands.** Their light may be faked, but it must die with the flame.
 - The flame is Christmas Carol's candle, noisier, and nothing else glows.
+- **The draw is one long pull**, quick at first, then slower and slower, never quite stopping: it has to look like power building. No hold, no anchor.
+- The bow sits to the right when drawn, clear of the middle of the screen.
+- The string bends at two points, above and below the fingers, with a short straight stretch behind them.
 - A new arrow is struck on a flint in the bow, like a match (a suggestion, not settled).
 
 **Controls.** Modern by default; the pause menu switches to retro. The pad is the second European one (the same as the first Japanese one).
@@ -422,7 +425,7 @@ This leans towards horror: the moment of darkness after each shot is where the f
 |---|---|---|
 | Look | D-pad, all four ways | D-pad left and right only |
 | Walk | Z forward, B back | D-pad up and down |
-| Strafe | Y left, C right (the user wrote X: to be confirmed) | L and R |
+| Strafe | Y left, C right | L and R |
 | Draw, and release to shoot | R | C |
 | Roll: over and round to face behind | L | B |
 | Prompts | A and X | |
