@@ -15,7 +15,7 @@ source "$HOME/.yaul.env"
 
 mkdir -p "$WORK"
 rsync -a --delete --exclude build/ "$REPO/saturn/$PROGRAM/" "$WORK/$PROGRAM/"
-cp "$REPO"/src/lighting/*.c "$REPO"/src/lighting/*.h "$WORK/$PROGRAM/"
+cp "$REPO"/src/lighting/*.c "$REPO"/src/lighting/*.h "$REPO"/src/cave/*.c "$REPO"/src/cave/*.h "$WORK/$PROGRAM/"
 # make has no header dependencies, and rsync keeps mtimes: rebuild everything
 touch "$WORK/$PROGRAM"/gen/* "$WORK/$PROGRAM"/*.c
 EXTRA_CFLAGS="-DBENCH $*" make -C "$WORK/$PROGRAM" -j"$(nproc)" >/dev/null

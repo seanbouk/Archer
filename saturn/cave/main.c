@@ -1,0 +1,1108 @@
+/*
+ * Spike 6, step 1: a cave you can walk about in, bigger than memory. It's made of chunks (a node, or a length of
+ * tunnel: tools/cave/make_cave.py) that stream off the disc as you come near and make room behind you.
+ *
+ * The drawing and the light are saturn/tunnel's: both CPUs do half of each frame, and the slave does the bounce
+ * with what's left of its own. What's new is that it's all done by cell, about 40 quads culled at once: a list made
+ * beforehand says which can be seen from this spot, then the view and the dark rule out most of those. Each CPU takes
+ * whole cells, so it works in its own cache and they only meet at the end.
+ *
+ * Up/down walk, left/right turn, L/R sidestep, A or C shoot, B more or fewer pieces, START hides the text.
+ * X paints whatever is truly black blue. Y surveys: every 3 m of the cave, four ways, at all four details.
+ * Test builds: BLUE, AT=<stop on the tour>, HOLD_YAW=<4096ths>, HOLD_LIGHT=<metres ahead>, BRIGHT=<of 256>, DETAIL=0..3,
+ * RELIGHT_AT=<Q10 metres>, AUTO_WALK (goes round the tour by itself), AUTO_SHOOT, NO_HUD, NO_HANDS, SURVEY, ONE_CPU, NO_CULL (draws every cell in the
+ * list: the picture has to be the same), FLOOR_BIAS=<eighths of a metre>, HIGH=<blocks of high work RAM>.
+ */
+#include <yaul.h>
+#include <string.h>
+
+#include "cave.h"
+#include "cave_data.h"
+#include "disc.h"
+
+#define CX 160
+#define CY 112
+#define FOCAL_X 228             /* 70 degrees across */
+#define ASPECT_Q28 287609000    /* pixels are taller than wide on a 4:3 screen: y x 1.0714 */
+#define EDGE_X 720              /* the view's sides, x/z in Q10, and top and bottom (y before the aspect) */
+#define EDGE_Y 471
+#define NEAR_Z 123              /* 0.12 m, Q10 */
+#define CRAM_ROCK 256           /* 512 colours a material: 16, each at 32 brightnesses */
+#define BLACK 2016              /* a plain black, for unlit rock with something lit behind it */
+
+#define NBUCKETS 384            /* 12.5 cm of depth each */
+#define MAX_CMDS 2000
+#ifdef NO_WIPE
+#define FIRST 2                 /* after the clip and the origin */
+#else
+#define FIRST 3                 /* after the clip, the origin and the wipe */
+#endif
+#define WIPE_Y 160              /* the VDP1 clears itself in vertical blank only, and runs out of time at line 198 (180 by the book) */
+#define NO_CMD 0xFFFF
+#define BLOCK 16                /* the CPUs take turns at blocks of commands, so neither waits for the other */
+
+#ifndef DETAIL
+#define DETAIL 2
+#endif
+#ifndef FLOOR_BIAS              /* floors count as nearer by this, so where one meets a wall the shared edge never flickers */
+#define FLOOR_BIAS 2
+#endif
+#ifndef HIGH
+#define HIGH (CV_BLOCKS - 12)                  /* chunks kept in high work RAM, which is faster; the rest go in low */
+#endif
+
+#define EYE 1536
+#define DARK_AT (17 * 1024)     /* the arrow lights nothing visibly further than this */
+#ifndef RELIGHT_AT
+#define RELIGHT_AT (8 * 1024)   /* rock further than this from the flame is relit every fourth frame */
+#endif
+#define FAINT 40                /* nor does a bounce below this */
+#define SECTORS_A_FRAME 4
+
+/* split in 4 x 4 nearer than the first distance, in 2 x 2 nearer than the second (Q10) */
+static const int32_t _split_z[4][2] = { { 0, 0 }, { 1024, 2560 }, { 2048, 5120 }, { 4096, 10240 } };
+
+typedef struct { int32_t x, y, z; uint32_t code; int16_t sx, sy; } vert_t;
+
+/* a chunk in memory, ready to use */
+typedef struct {
+    const int16_t *cell, *vert, *cen, *nrm, *spos, *snrm, *lweight;
+    const uint16_t *corner, *snear, *lstart, *lpatch, *vis, *spot;
+    const struct face *face;
+    const cv_index *ix;                 /* NULL: empty */
+    uint32_t patch0, shade0, quads, cells;
+} chunk_t;
+typedef struct { int16_t x, y, z, r; uint16_t v0, vn, q0, qn; } cell_t;
+/* which way a quad faces, and its corners: one cache line */
+typedef struct face { int16_t nx, ny, nz; uint16_t mat; int32_t d; uint8_t v[4]; } face_t;
+#define CELL_QUADS 40
+
+/* a cell to draw this frame */
+typedef struct { uint8_t block, cell, dark, cpu; uint32_t fresh; } seen_t;    /* fresh: light worked out since this frame will do */
+
+typedef struct { uint32_t quads, quads_max, draw, draw_max, cpu, cpu_max, at; } survey_t;
+
+#define SURVEY_FRAMES (CV_TOUR * 4)
+
+/* Shared between the CPUs: cache-through. */
+static int16_t _indirect[CV_SLOTS * CV_SLOT] __uncached;
+static volatile uint16_t _glow[CV_BLOCKS][32] __uncached;    /* the most bounced light in each cell */
+static volatile uint32_t _sweeps __uncached;
+static volatile uint32_t _slave_up __uncached;
+static volatile uint32_t _go __uncached, _gone __uncached;      /* the half-job the slave should do, and has done */
+
+static int16_t _out[CV_SLOTS * CV_SLOT];       /* slave only */
+
+static uint8_t _high[HIGH > 0 ? HIGH : 1][CV_BLOCK] __aligned(16);
+static cv_world _world;
+static chunk_t _chunk[CV_BLOCKS];
+static uint8_t _where[CV_CHUNKS];       /* which block a chunk's in; 255 for none */
+static seen_t _seen[CV_MAX_CELLS];
+static uint32_t _nseen;
+
+
+
+static vdp1_cmdt_t _cmdts[MAX_CMDS] __aligned(32);
+static vdp1_cmdt_list_t _list = { .cmdts = _cmdts, .count = 0 };
+static vdp1_vram_partitions_t _vram;
+/* each CPU's half of the draw list, and its working space */
+typedef struct {
+    uint16_t head[NBUCKETS], tail[NBUCKETS];
+    uint32_t next, quads, dark; /* the next free command */
+    vert_t g[5][5];
+    uint8_t lg[5][5];
+    vert_t v[256];              /* the cell being drawn */
+    uint32_t lit[CV_BLOCKS * CV_SHADES];        /* a corner's light, with the frame it's for on top */
+} __aligned(16) half_t;
+static half_t _half[2];
+static uint32_t _ncmd, _stamp;
+static uint16_t _w_ctrl, _w_pmod, _w_poly, _w_flat, _tex0, _lut0, _grd0;
+static uint32_t _gt[MAX_CMDS][2];       /* a gouraud table a command */
+
+static vec_t _cam, _light, _light_cam, _vel;
+static int32_t _s14, _c14;      /* the camera's heading, Q28 */
+static uint32_t _bright;        /* the flame, Q8 */
+static uint32_t _detail = DETAIL;
+
+static volatile uint32_t _vblanks;
+static volatile uint16_t _t_drawn;
+static volatile bool _drawn;
+
+static inline int32_t _mulhi(int32_t a, int32_t b) { return (int32_t)(((int64_t)a * b) >> 32); }
+static inline int32_t _sin(int32_t a) { return cv_sin[a & 4095]; }
+static inline int32_t _cos(int32_t a) { return cv_sin[(a & 4095) + 1024]; }
+
+static void
+_vblank_out(void *work __unused)
+{
+    _vblanks++;
+    smpc_peripheral_intback_issue();
+}
+
+static void
+_sprite_end(void)
+{
+    if (!_drawn) { _t_drawn = cpu_frt_count_get(); _drawn = true; }
+}
+
+/* ------------------------------------------------------------------ light */
+
+/* The arrow's light on a surface with normal n (Q14), d (Q10) away: I cos / max(d2, 0.35), Q12. */
+static inline uint32_t
+_arrow(int32_t nx, int32_t ny, int32_t nz, int32_t dx, int32_t dy, int32_t dz)
+{
+    dx >>= 2; dy >>= 2; dz >>= 2;                       /* Q8 */
+    const int32_t nd = nx * dx + ny * dy + nz * dz;
+    if (nd <= 0) return 0;
+    const uint32_t d2 = (uint32_t)(dx * dx + dy * dy + dz * dz) >> 8;
+    uint32_t g;
+    if (d2 < 1024) g = cv_falloff[d2 >> 2];
+    else if (d2 < 16384) g = cv_falloff[256 + (d2 >> 6)];
+    else if (d2 < 262144) g = cv_falloff[512 + (d2 >> 10)];
+    else return 0;
+    const uint64_t e = (uint64_t)((uint32_t)nd >> 14) * g;
+    const uint32_t v = (uint32_t)(e >> 16);
+    return ((v > 32767 ? 32767 : v) * _bright) >> 8;
+}
+
+/* The bounce at a corner: the average of the patches round it. */
+static inline __always_inline uint32_t
+_bounce(const uint16_t *k)
+{
+    const int16_t * const d = (const int16_t *)((uintptr_t)_indirect & ~0x20000000UL);  /* through the cache: it was emptied when the frame began */
+    return (uint32_t)(d[k[0]] + d[k[1]] + d[k[2]] + d[k[3]]) >> 2;
+}
+
+static uint32_t __noinline
+_light_corner(half_t *w, const chunk_t *h, uint32_t i, const vec_t *light)
+{
+    const int16_t * const c = &h->spos[i * 3], * const n = &h->snrm[i * 3];
+    uint32_t e = _arrow(n[0], n[1], n[2], light->x - c[0], light->y - c[1], light->z - c[2]);
+    if (e > 32767) e = 32767;
+    e += _bounce(&h->snear[i * 4]);
+    w->lit[h->shade0 + i] = _stamp << 17 | e;
+    return e;
+}
+
+/* All the light at a corner, worked out when the first quad that needs it is drawn. Rock a long way from the flame
+ * is only lit again every fourth frame, a quarter of the cells at a time. */
+static inline __always_inline uint32_t
+_corner(half_t *w, const chunk_t *h, uint32_t i, const vec_t *light, uint32_t fresh)
+{
+    const uint32_t m = w->lit[h->shade0 + i];
+    return (m >> 17) - fresh <= _stamp - fresh ? m & 0x1FFFF : _light_corner(w, h, i, light);
+}
+
+/* ------------------------------------------------------------------ drawing */
+
+static inline uint8_t
+_level(uint32_t light)
+{
+    light >>= 2;
+    return cv_level[light > 1024 ? 1024 : light];
+}
+
+/* The SH-2's divider works while the CPU gets on: start it, and collect 39 cycles later. */
+#define DIVU_DVSR (*(volatile int32_t *)0xFFFFFF00)
+#define DIVU_DVDNT (*(volatile int32_t *)0xFFFFFF04)
+
+static inline __always_inline void
+_vert_finish(vert_t *v)
+{
+    const int32_t x = v->x, y = v->y, z = v->z;
+    if (z < NEAR_Z) {
+        uint32_t code = 16;
+        const int32_t ex = z * EDGE_X, ey = z * EDGE_Y, x10 = x << 10, y10 = y << 10;
+        if (x10 < -ex) code |= 1;
+        if (x10 > ex) code |= 2;
+        if (y10 < -ey) code |= 4;
+        if (y10 > ey) code |= 8;
+        v->code = code;
+        return;
+    }
+    DIVU_DVSR = z;
+    DIVU_DVDNT = FOCAL_X << 16;
+    uint32_t code = 0;
+    const int32_t ex = z * EDGE_X, ey = z * EDGE_Y, x10 = x << 10, y10 = y << 10;
+    if (x10 < -ex) code |= 1;
+    if (x10 > ex) code |= 2;
+    if (y10 < -ey) code |= 4;
+    if (y10 > ey) code |= 8;
+    v->code = code;
+    const int32_t rz = DIVU_DVDNT << 8;
+    int32_t px = _mulhi(x << 8, rz), py = _mulhi(_mulhi(y << 12, ASPECT_Q28), rz);
+    if (code) {
+        if (px < -900) px = -900; else if (px > 900) px = 900;
+        if (py < -900) py = -900; else if (py > 900) py = 900;
+    }
+    v->sx = (int16_t)(CX + px);
+    v->sy = (int16_t)(CY - py);
+}
+
+/* a chunk's own idea of a place: everything in it is measured from its middle */
+static inline vec_t
+_local(const chunk_t *h, const vec_t *p)
+{
+    return (vec_t){ p->x - h->ix->org[0], p->y - h->ix->org[1], p->z - h->ix->org[2] };
+}
+
+/* Which cells to draw: of those that can be seen from this chunk, the ones in view and not in the dark. A dark
+ * one that's nearer than the flame is drawn plain black, as it may hide something lit. */
+static uint32_t
+_choose(void)
+{
+    const chunk_t * const here = &_chunk[_world.here];
+    uint32_t n = 0, missing = 0, load[2] = { 0, 0 };
+    for (uint32_t i = here->spot[_world.spot], end = here->spot[_world.spot + 1]; i < end; i++) {
+        const uint32_t w = here->vis[i], b = _where[w >> 5];
+        if (b == 255) {                 /* not here yet: it only matters if it's near enough to be lit */
+            const cv_index * const x = &cv_chunk[w >> 5];
+            const int32_t dx = (x->org[0] - _light.x) >> 4, dz = (x->org[2] - _light.z) >> 4;
+            if (dx * dx + dz * dz < (24 * 64) * (24 * 64)) missing++;
+            continue;
+        }
+        const chunk_t * const h = &_chunk[b];
+        const cell_t * const c = (const cell_t *)h->cell + (w & 31);
+        uint32_t dark = 0, fresh = _stamp, cost = 2;
+#ifndef NO_CULL
+        const int32_t x = c->x + h->ix->org[0] - _cam.x, y = c->y + h->ix->org[1] - _cam.y, z = c->z + h->ix->org[2] - _cam.z, r = c->r;
+        const int32_t vz = _mulhi(x << 4, _s14) + _mulhi(z << 4, _c14);
+        if (vz + r < NEAR_Z) continue;
+        const int32_t vx = _mulhi(x << 4, _c14) - _mulhi(z << 4, _s14);
+        /* outside a side of the view: 1.225 and 1.105 are how far the slanted planes stretch r */
+        if ((((vx < 0 ? -vx : vx) - (r * 1255 >> 10)) << 10) > (vz + r) * EDGE_X && (((vx < 0 ? -vx : vx) << 10) - vz * EDGE_X) > r * 1255) continue;
+        if ((((y < 0 ? -y : y) << 10) - vz * EDGE_Y) > r * 1132) continue;
+        const int32_t lx = (c->x + h->ix->org[0] - _light.x) >> 4, ly = (c->y + h->ix->org[1] - _light.y) >> 4, lz = (c->z + h->ix->org[2] - _light.z) >> 4;
+        const int32_t far = (DARK_AT + r) >> 4, some = (RELIGHT_AT + r) >> 4, d2 = lx * lx + ly * ly + lz * lz;
+        if (_glow[b][w & 31] < FAINT && d2 > far * far) {
+            if (vz - r > _light_cam.z) continue;
+            dark = cost = 1;
+        }
+        if (d2 > some * some && _stamp > 4) fresh = _stamp - ((_stamp + w) & 3);
+        /* near ones are split, which is most of the work */
+        const int32_t near = vz - r;
+        if (near < _split_z[_detail][0]) cost = 8;
+        else if (near < _split_z[_detail][1]) cost = 5;
+#endif
+        _seen[n++] = (seen_t){ (uint8_t)b, (uint8_t)(w & 31), (uint8_t)dark, (uint8_t)(load[1] < load[0]), fresh };
+        load[load[1] < load[0]] += cost * c->qn;
+    }
+    _nseen = n;
+    return missing;
+}
+
+/* One command, linked into its depth bucket. */
+static inline __always_inline vdp1_cmdt_t *
+_link(half_t *h, uint32_t nearer, const vert_t *a, const vert_t *b, const vert_t *c, const vert_t *d)
+{
+    const uint32_t i = h->next;
+    if (i >= MAX_CMDS - 2 * BLOCK) return &_cmdts[MAX_CMDS - 1];
+    h->next = (i + 1) % BLOCK ? i + 1 : i + 1 + BLOCK;
+    h->quads++;
+    vdp1_cmdt_t * const m = &_cmdts[i];
+    uint32_t bk = (uint32_t)(a->z + b->z + c->z + d->z) >> 9;
+    bk = bk > nearer ? bk - nearer : 0;
+    if (bk >= NBUCKETS) bk = NBUCKETS - 1;
+    if (h->head[bk] == NO_CMD) h->tail[bk] = (uint16_t)i;
+    m->cmd_link = (uint16_t)(h->head[bk] << 2);
+    h->head[bk] = (uint16_t)i;
+    m->cmd_xa = a->sx; m->cmd_ya = a->sy;
+    m->cmd_xb = b->sx; m->cmd_yb = b->sy;
+    m->cmd_xc = c->sx; m->cmd_yc = c->sy;
+    m->cmd_xd = d->sx; m->cmd_yd = d->sy;
+    return m;
+}
+
+/* Rock, with its brightness at each corner. The pixels come out of the look-up table at 16, so gouraud's own 16
+ * (no change) is subtracted for us: a corner's value is simply its level. Green and blue stay at 16. */
+static inline __always_inline void
+_emit(half_t *h, uint32_t nearer, const vert_t *a, const vert_t *b, const vert_t *c, const vert_t *d, uint32_t tex, uint32_t size, uint16_t colr,
+      uint32_t la, uint32_t lb, uint32_t lc, uint32_t ld)
+{
+    #define N16 0xC200
+    vdp1_cmdt_t * const m = _link(h, nearer, a, b, c, d);
+    const uint32_t i = (uint32_t)(m - _cmdts);
+    m->cmd_ctrl = _w_ctrl;
+    m->cmd_pmod = _w_pmod;
+    m->cmd_colr = colr;
+    m->cmd_srca = (uint16_t)(_tex0 + (tex >> 4));
+    m->cmd_size = (uint16_t)(size >> 3 << 8 | size);
+    m->cmd_grda = (uint16_t)(_grd0 + i);
+    _gt[i][0] = (N16 | la) << 16 | N16 | lb;
+    _gt[i][1] = (N16 | lc) << 16 | N16 | ld;
+}
+
+/* Rock too dark to see: nothing, unless it's nearer than the flame and so might hide something lit. */
+static inline __always_inline void
+_dark(half_t *h, uint32_t nearer, const vert_t *a, const vert_t *b, const vert_t *c, const vert_t *d)
+{
+    if (a->z > _light_cam.z) { h->dark++; return; }
+    vdp1_cmdt_t * const m = _link(h, nearer, a, b, c, d);
+    m->cmd_ctrl = _w_poly;
+    m->cmd_pmod = _w_flat;
+    m->cmd_colr = BLACK;
+}
+
+/* A quad near the camera, as n x n pieces. The pieces are small enough that one reaching behind the
+ * near plane is always off the side of the screen, so those are just dropped. */
+static inline __always_inline void
+_split(half_t *h, const chunk_t *ch, uint32_t q, const vert_t *V, const uint8_t *vi, const uint32_t sh, uint16_t base)
+{
+    const uint32_t nearer = ch->face[q].mat ? FLOOR_BIAS : 0;
+    vert_t (* const g)[5] = h->g;
+    const int32_t n = 1 << sh;
+    const vert_t *A = &V[vi[0]], *B = &V[vi[1]], *C = &V[vi[2]], *D = &V[vi[3]];
+    /* down the two sides (x n), and across between them (x n x n), by adding steps */
+    int32_t lx = A->x * n, ly = A->y * n, lz = A->z * n, rx = B->x * n, ry = B->y * n, rz = B->z * n;
+    const int32_t dlx = D->x - A->x, dly = D->y - A->y, dlz = D->z - A->z;
+    const int32_t drx = C->x - B->x, dry = C->y - B->y, drz = C->z - B->z;
+    for (int32_t v = 0; v <= n; v++) {
+        int32_t x = lx * n, y = ly * n, z = lz * n;
+        const int32_t sx = rx - lx, sy = ry - ly, sz = rz - lz;
+        for (int32_t u = 0; u <= n; u++) {
+            vert_t * const o = &g[v][u];
+            o->x = x >> (2 * sh); o->y = y >> (2 * sh); o->z = z >> (2 * sh);
+            _vert_finish(o);
+            x += sx; y += sy; z += sz;
+        }
+        lx += dlx; ly += dly; lz += dlz;
+        rx += drx; ry += dry; rz += drz;
+    }
+    uint8_t (* const lg)[5] = h->lg;
+    const uint16_t * const k = &ch->corner[q * 4];
+    vec_t cn[4];
+    int32_t cb[4];
+    for (uint32_t i = 0; i < 4; i++) {
+        const int16_t *w = &ch->snrm[k[i] * 3];
+        cn[i] = (vec_t){ _mulhi(w[0] << 4, _c14) - _mulhi(w[2] << 4, _s14), w[1], _mulhi(w[0] << 4, _s14) + _mulhi(w[2] << 4, _c14) };
+        cb[i] = (int32_t)_bounce(&ch->snear[k[i] * 4]);
+    }
+    for (int32_t v = 0; v <= n; v++)
+        for (int32_t u = 0; u <= n; u++) {
+            const int32_t wa = (n - u) * (n - v), wb = u * (n - v), wc = u * v, wd = (n - u) * v;
+            #define MIX(f) ((cn[0].f * wa + cn[1].f * wb + cn[2].f * wc + cn[3].f * wd) >> (2 * sh))
+            const vert_t * const o = &g[v][u];
+            const uint32_t e = _arrow(MIX(x), MIX(y), MIX(z), _light_cam.x - o->x, _light_cam.y - o->y, _light_cam.z - o->z);
+            lg[v][u] = _level(e + ((uint32_t)(cb[0] * wa + cb[1] * wb + cb[2] * wc + cb[3] * wd) >> (2 * sh)));
+        }
+    const uint16_t *tb = &cv_tex_base[ch->face[q].mat * 12 + sh * 5];
+    uint32_t cell = 0;
+    for (int32_t v = 0; v < n; v++)
+        for (int32_t u = 0; u < n; u++, cell++) {
+            const vert_t *a = &g[v][u], *b = a + 1, *c = b + 5, *d = a + 5;
+            if ((a->code & b->code & c->code & d->code) || ((a->code | b->code | c->code | d->code) & 16)) continue;
+            const uint8_t * const l = &lg[v][u];
+            if (!(l[0] | l[1] | l[5] | l[6])) { _dark(h, nearer, a, b, c, d); continue; }
+            /* smaller textures further away: a metre is 48 pixels at 4.75 m */
+            const int32_t z = a->z;
+            #define L l[0], l[1], l[6], l[5]
+            if (sh == 2) {
+                if (z < 4864) _emit(h, nearer, a, b, c, d, tb[0] + (cell << 8), 16, base, L);
+                else _emit(h, nearer, a, b, c, d, tb[1] + (cell << 6), 8, base, L);
+            } else {
+                if (z < 4864) _emit(h, nearer, a, b, c, d, tb[0] + (cell << 10), 32, base, L);
+                else if (z < 9728) _emit(h, nearer, a, b, c, d, tb[1] + (cell << 8), 16, base, L);
+                else _emit(h, nearer, a, b, c, d, tb[2] + (cell << 6), 8, base, L);
+            }
+        }
+}
+
+static void __noinline _split4(half_t *h, const chunk_t *ch, uint32_t q, const vert_t *V, const uint8_t *vi, uint16_t base) { _split(h, ch, q, V, vi, 2, base); }
+static void __noinline _split2(half_t *h, const chunk_t *ch, uint32_t q, const vert_t *V, const uint8_t *vi, uint16_t base) { _split(h, ch, q, V, vi, 1, base); }
+
+/* This CPU's cells. _choose shares them out by what they'll cost, the same way every time you're in the same place. */
+static void
+_build(uint32_t odd)
+{
+    half_t * const h = &_half[odd];
+    for (uint32_t b = 0; b < NBUCKETS; b++) h->head[b] = NO_CMD;
+    h->next = (1 + odd) * BLOCK;
+    h->quads = h->dark = 0;
+    const int32_t z4 = _split_z[_detail][0], z2 = _split_z[_detail][1];
+
+    for (uint32_t s = 0; s < _nseen; s++) {
+        if (_seen[s].cpu != odd) continue;
+        const chunk_t * const ch = &_chunk[_seen[s].block];
+        const cell_t * const cl = (const cell_t *)ch->cell + _seen[s].cell;
+        const vec_t cam = _local(ch, &_cam), light = _local(ch, &_light);
+        vert_t * const V = h->v;
+        /* which quads face you, then the corners those use, into camera space */
+        uint8_t used[256] __aligned(4), front[CELL_QUADS];
+        for (uint32_t i = 0; i < (uint32_t)(cl->vn + 3) >> 2; i++) ((uint32_t *)used)[i] = 0;
+        const int32_t cx = cam.x >> 2, cy = cam.y >> 2, cz = cam.z >> 2;
+        uint32_t left = 0;
+        const face_t *w = &ch->face[cl->q0];
+        for (uint32_t q = 0; q < cl->qn; q++, w++) {
+            if (w->nx * cx + w->ny * cy + w->nz * cz <= w->d) continue;
+            front[left++] = (uint8_t)q;
+            used[w->v[0]] = used[w->v[1]] = used[w->v[2]] = used[w->v[3]] = 1;
+        }
+        if (!left) continue;
+        const int16_t *p = &ch->vert[cl->v0 * 3];
+        for (uint32_t i = 0; i < cl->vn; i++, p += 3) {
+            if (!used[i]) continue;
+            const int32_t dx = (p[0] - cam.x) << 4, dz = (p[2] - cam.z) << 4;
+            V[i].x = _mulhi(dx, _c14) - _mulhi(dz, _s14);
+            V[i].y = p[1] - cam.y;
+            V[i].z = _mulhi(dx, _s14) + _mulhi(dz, _c14);
+            _vert_finish(&V[i]);
+        }
+        for (const uint8_t *next = front; left > 0; left--) {
+            const uint32_t q = cl->q0 + *next++;
+            const face_t * const f = &ch->face[q];
+            const uint8_t * const vi = f->v;
+            const vert_t *A = &V[vi[0]], *B = &V[vi[1]], *C = &V[vi[2]], *D = &V[vi[3]];
+            if (A->code & B->code & C->code & D->code) continue;
+            const uint32_t mat = f->mat, nearer = mat ? FLOOR_BIAS : 0;
+            const uint16_t base = (uint16_t)(_lut0 + mat * 4);
+            int32_t z = A->z;
+            if (B->z < z) z = B->z;
+            if (C->z < z) z = C->z;
+            if (D->z < z) z = D->z;
+            if (z < z4 || z < NEAR_Z) { _split4(h, ch, q, V, vi, base); continue; }
+            if (_seen[s].dark) { _dark(h, nearer, A, B, C, D); continue; }
+            if (z < z2) { _split2(h, ch, q, V, vi, base); continue; }
+            const uint16_t * const cr = &ch->corner[q * 4];
+            uint32_t l[4];
+            for (uint32_t k = 0; k < 4; k++) l[k] = _level(_corner(h, ch, cr[k], &light, _seen[s].fresh));
+            if (!(l[0] | l[1] | l[2] | l[3])) { _dark(h, nearer, A, B, C, D); continue; }
+            static const uint8_t size[4] = { 64, 32, 16, 8 };
+            const uint32_t k = z < 4864 ? 0 : z < 9728 ? 1 : z < 19456 ? 2 : 3;    /* 48, 24, 12 pixels a metre */
+            _emit(h, nearer, A, B, C, D, cv_tex_base[mat * 12 + k], size[k], base, l[0], l[1], l[2], l[3]);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ two CPUs */
+
+/* Handing memory over. The compiler can't see the other CPU: without SETTLE it may keep a shared value in a register
+ * for ever, or write one after the flag that says it's ready. FRESH also empties this CPU's cache, which doesn't
+ * see the other's writes (NO_PURGE shows what happens without). */
+#define SETTLE() __asm__ volatile ("" : : : "memory")
+#ifdef NO_PURGE
+#define FRESH() SETTLE()
+#else
+#define FRESH() do { SETTLE(); cpu_cache_purge(); SETTLE(); } while (0)
+#endif
+
+/* The bounce, for the slave: the arrow's light on every patch, then a gathering, a cell at a time so no slice is long.
+ * Cells near the flame go every time round; further ones every fourth, and past 20 m every sixteenth. */
+static void
+_bounce_slice(const vec_t *light)
+{
+    static uint32_t b = 0, cell = 0, phase = 0, pass = 0;
+    for (uint32_t tries = 0; tries < 24; tries++) {
+        const chunk_t * const h = &_chunk[b];
+        if (!h->ix || cell >= h->cells) {
+            cell = 0;
+            if (++b < CV_BLOCKS) continue;
+            b = 0;
+            if (++phase == 2) { phase = 0; pass++; _sweeps++; }
+            continue;
+        }
+        const cell_t * const c = (const cell_t *)h->cell + cell;
+        const vec_t l = _local(h, light);
+        const int32_t x = (l.x - c->x) >> 4, y = (l.y - c->y) >> 4, z = (l.z - c->z) >> 4, reach = (10 * 1024 + c->r) >> 4;
+        if (x * x + y * y + z * z > reach * reach && ((pass + cell) & (x * x + y * y + z * z > 1280 * 1280 ? 15 : 3))) { cell++; continue; }
+        const uint32_t end = c->q0 + c->qn;
+        if (phase == 0) {
+            const int16_t *p = &h->cen[c->q0 * 3], *n = &h->nrm[c->q0 * 3];
+            for (uint32_t q = c->q0; q < end; q++, p += 3, n += 3) {
+                const uint32_t e = _arrow(n[0], n[1], n[2], l.x - p[0], l.y - p[1], l.z - p[2]) + (uint32_t)_indirect[h->patch0 + q];
+                _out[h->patch0 + q] = (int16_t)(e > 32767 ? 32767 : e);
+            }
+        } else {
+            static uint32_t part = 0, most = 0;
+            const uint32_t from = c->q0 + part, to = from + 10 < end ? from + 10 : end;
+            const uint16_t *lp = &h->lpatch[h->lstart[from]];
+            const int16_t *lw = &h->lweight[h->lstart[from]];
+            if (part == 0) most = 0;
+            for (uint32_t q = from; q < to; q++) {
+                int32_t acc = 0;                /* weights sum to under 1, so this can't overflow */
+                for (uint32_t k = (uint32_t)(h->lstart[q + 1] - h->lstart[q]); k > 0; k--) acc += (int32_t)*lw++ * _out[*lp++];
+                const uint32_t e = (uint32_t)(acc << 1) >> 16;
+                if (e > most) most = e;
+                _indirect[h->patch0 + q] = (int16_t)e;
+            }
+            part += 10;
+            if (to < end) return;
+            part = 0;
+            _glow[b][cell] = (uint16_t)most;
+        }
+        cell++;
+        return;
+    }
+}
+
+/* Chunks that have come or gone: their light starts from nothing, and links to one that's gone find it dark. */
+static void
+_slave_chunks(void)
+{
+    static const cv_index *had[CV_BLOCKS];
+    for (uint32_t k = 0; k < 2; k++)
+        for (uint32_t b = 0; b < CV_BLOCKS; b++) {
+            const cv_index * const is = _chunk[b].ix, * const x = k ? is : had[b];
+            if (is == had[b]) continue;
+            if (x) for (uint32_t p = x->slot * CV_SLOT, q = x->quads; q > 0; q--, p++) _out[p] = _indirect[p] = 0;
+            for (uint32_t c = 0; c < 32; c++) _glow[b][c] = 0;
+            if (k) had[b] = is;
+        }
+}
+
+static void
+_slave_entry(void)
+{
+    vec_t light = { 0, 0, 0 };
+    _slave_up = 1;
+    while (true) {
+        const uint32_t job = _go;
+        if (job != _gone) {
+            FRESH();                    /* what the master wrote since */
+            light = _light;
+            _slave_chunks();
+#ifndef ONE_CPU
+            _build(1);
+#endif
+            SETTLE();
+            _gone = job;
+        } else _bounce_slice(&light);
+    }
+}
+
+/* Both halves of a job. Returns how long the master waited. */
+static uint32_t
+_do_job(void)
+{
+    const uint32_t job = _go + 1;
+    SETTLE();
+    _go = job;
+    _build(0);
+#ifdef ONE_CPU
+    _build(1);
+#endif
+    const uint16_t t = cpu_frt_count_get();
+    while (_gone != job) for (volatile uint32_t i = 0; i < 8; i++) { }
+    FRESH();                            /* what the slave wrote */
+    return (uint16_t)(cpu_frt_count_get() - t);
+}
+
+static void __unused
+_rgb_quad(const int16_vec2_t *v, uint32_t grd)
+{
+    static const vdp1_cmdt_draw_mode_t gouraud = { .cc_mode = 4 };
+    vdp1_cmdt_t *c = &_cmdts[_ncmd++];
+    memset(c, 0, sizeof(*c));
+    vdp1_cmdt_polygon_set(c);
+    vdp1_cmdt_color_set(c, RGB1555(1, 16, 16, 16));     /* gouraud's 16 is neutral: the tables are the colours */
+    vdp1_cmdt_draw_mode_set(c, gouraud);
+    vdp1_cmdt_vtx_set(c, v);
+    vdp1_cmdt_gouraud_base_set(c, (vdp1_vram_t)&_vram.gouraud_base[grd]);
+}
+
+/* Join the buckets far to near, then the flame and the hands' stand-in on top. */
+static void
+_finish(void)
+{
+    uint16_t *link = &_cmdts[FIRST - 1].cmd_link;
+    for (int32_t b = NBUCKETS - 1; b >= 0; b--)
+        for (uint32_t k = 0; k < 2; k++) {
+            if (_half[k].head[b] == NO_CMD) continue;
+            *link = (uint16_t)(_half[k].head[b] << 2);
+            link = &_cmdts[_half[k].tail[b]].cmd_link;
+        }
+    _ncmd = _half[0].next > _half[1].next ? _half[0].next : _half[1].next;
+    *link = (uint16_t)(_ncmd << 2);
+#ifndef NO_HANDS
+    if (_light_cam.z >= NEAR_Z && _bright > 0) {
+        vert_t f = { .x = _light_cam.x, .y = _light_cam.y, .z = _light_cam.z };
+        _vert_finish(&f);
+        int32_t s = (12 * 1024) / f.z;
+        if (s < 2) s = 2;
+        if (s > 24) s = 24;
+        for (uint32_t k = 0; k < 2; k++, s = (s + 1) / 2) {
+            const int16_vec2_t v[4] = {
+                INT16_VEC2_INITIALIZER((int16_t)f.sx, (int16_t)(f.sy - 2 * s)), INT16_VEC2_INITIALIZER((int16_t)(f.sx + s), f.sy),
+                INT16_VEC2_INITIALIZER((int16_t)f.sx, (int16_t)(f.sy + s)), INT16_VEC2_INITIALIZER((int16_t)(f.sx - s), f.sy)
+            };
+            _rgb_quad(v, k);
+        }
+    }
+    static const int16_vec2_t hand[4] = {
+        INT16_VEC2_INITIALIZER(236, 176), INT16_VEC2_INITIALIZER(284, 164),
+        INT16_VEC2_INITIALIZER(319, 223), INT16_VEC2_INITIALIZER(224, 223)
+    };
+    _rgb_quad(hand, 2);
+#endif
+    memset(&_cmdts[_ncmd], 0, sizeof(vdp1_cmdt_t));
+    vdp1_cmdt_end_set(&_cmdts[_ncmd++]);
+    _list.count = (uint16_t)_ncmd;
+}
+
+/* The rock's colours, with black as black or as blue. The back screen is behind everything not drawn. */
+static void
+_colours_set(bool blue)
+{
+    const uint16_t black = blue ? 0x8000 | 31 << 10 | 8 << 5 : 0x8000;
+    volatile uint16_t * const cram = (volatile uint16_t *)VDP2_CRAM(0);
+    for (uint32_t i = 0; i < CV_CRAM; i++) cram[CRAM_ROCK + i] = cv_cram[i] == 0x8000 ? black : cv_cram[i];
+    cram[BLACK] = black;
+    *(volatile uint16_t *)VDP2_VRAM_ADDR(3, 0x01FFFE) = black;
+}
+
+static void
+_video_init(void)
+{
+    static const int16_vec2_t clip = INT16_VEC2_INITIALIZER(319, 223);
+    static const int16_vec2_t local = INT16_VEC2_INITIALIZER(0, 0);
+
+    /* draw only once a list has fully arrived (see saturn/boot) */
+    vdp1_sync_interval_set(-1);
+    vdp1_vram_partitions_set(MAX_CMDS + 8, (CV_TEX_BYTES + 31) & ~31, MAX_CMDS + 4, 1);
+    vdp1_vram_partitions_get(&_vram);
+    memcpy((void *)_vram.texture_base, cv_tex, CV_TEX_BYTES);
+    _tex0 = (uint16_t)(((uintptr_t)_vram.texture_base >> 3) & 0xFFFF);
+    static const rgb1555_t g[3][4] = {
+        { RGB1555_INITIALIZER(1, 20, 5, 0), RGB1555_INITIALIZER(1, 31, 14, 2), RGB1555_INITIALIZER(1, 31, 18, 4), RGB1555_INITIALIZER(1, 31, 14, 2) },
+        { RGB1555_INITIALIZER(1, 31, 20, 6), RGB1555_INITIALIZER(1, 31, 28, 14), RGB1555_INITIALIZER(1, 31, 31, 26), RGB1555_INITIALIZER(1, 31, 28, 14) },
+        { RGB1555_INITIALIZER(1, 14, 8, 4), RGB1555_INITIALIZER(1, 31, 21, 12), RGB1555_INITIALIZER(1, 12, 7, 4), RGB1555_INITIALIZER(1, 3, 2, 1) }
+    };
+    for (uint32_t i = 0; i < 3; i++)
+        for (uint32_t k = 0; k < 4; k++) _vram.gouraud_base[i].colors[k] = g[i][k];
+
+    /* a texel's 16 colours at the middle brightness, for each material: the low 5 bits are the brightness, the next 4
+     * the colour, so gouraud's "red" slides a pixel between darkened palettes */
+    _lut0 = (uint16_t)(((uintptr_t)_vram.clut_base >> 3) & 0xFFFF);
+    _grd0 = (uint16_t)((((uintptr_t)&_vram.gouraud_base[4]) >> 3) & 0xFFFF);
+    volatile uint16_t * const lut = (volatile uint16_t *)_vram.clut_base;
+    for (uint32_t i = 0; i < 32; i++) lut[i] = (uint16_t)(CRAM_ROCK + i * 32 + 16);
+
+    vdp2_sync();                    /* sends the registers; after this only the text needs it */
+    vdp2_sync_wait();
+
+    memset(_cmdts, 0, sizeof(_cmdts));
+    vdp1_cmdt_system_clip_coord_set(&_cmdts[0]);
+    vdp1_cmdt_vtx_system_clip_coord_set(&_cmdts[0], clip);
+    vdp1_cmdt_local_coord_set(&_cmdts[1]);
+    vdp1_cmdt_vtx_local_coord_set(&_cmdts[1], local);
+#ifndef NO_WIPE
+    /* so the lines it misses are painted clear first, or old quads stay wherever nothing covers them */
+    static const int16_vec2_t wipe[4] = {
+        INT16_VEC2_INITIALIZER(0, WIPE_Y), INT16_VEC2_INITIALIZER(319, WIPE_Y), INT16_VEC2_INITIALIZER(319, 223), INT16_VEC2_INITIALIZER(0, 223)
+    };
+    static const vdp1_cmdt_draw_mode_t clear = { .trans_pixel_disable = 1, .end_code_disable = 1 };
+    vdp1_cmdt_polygon_set(&_cmdts[2]);
+    vdp1_cmdt_draw_mode_set(&_cmdts[2], clear);
+    vdp1_cmdt_vtx_set(&_cmdts[2], wipe);                /* colour 0: the VDP2 sees no sprite there */
+#endif
+    vdp1_cmdt_link_type_set(&_cmdts[FIRST - 1], VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
+
+    /* the words every rock quad shares: every index is a colour (no transparent 0, no end codes) */
+    static const vdp1_cmdt_draw_mode_t mode = {
+        .cc_mode = 4, .color_mode = VDP1_CMDT_CM_CLUT_16, .trans_pixel_disable = 1, .end_code_disable = 1
+    };
+    vdp1_cmdt_t t;
+    memset(&t, 0, sizeof(t));
+    vdp1_cmdt_distorted_sprite_set(&t);
+    vdp1_cmdt_draw_mode_set(&t, mode);
+    vdp1_cmdt_link_type_set(&t, VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
+    _w_ctrl = t.cmd_ctrl;
+    _w_pmod = t.cmd_pmod;
+    static const vdp1_cmdt_draw_mode_t flat = { .trans_pixel_disable = 1, .end_code_disable = 1 };
+    memset(&t, 0, sizeof(t));
+    vdp1_cmdt_polygon_set(&t);
+    vdp1_cmdt_draw_mode_set(&t, flat);
+    vdp1_cmdt_link_type_set(&t, VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
+    _w_poly = t.cmd_ctrl;
+    _w_flat = t.cmd_pmod;
+}
+
+/* ------------------------------------------------------------------ the arrow */
+
+enum { HELD, FLYING, OUT, LIGHTING };
+
+/* ------------------------------------------------------------------ chunks coming and going */
+
+static int32_t _reading = -1;           /* the block being read into */
+static const cv_index *_reading_ix;
+static uint32_t _t_let_go[CV_BLOCKS], _frame;
+static uint32_t _goal = 0;             /* the chunk to be in */
+
+static uint8_t *
+_block(uint32_t b)
+{
+    return b < HIGH ? _high[b] : (uint8_t *)LWRAM(0) + (b - HIGH) * CV_BLOCK;
+}
+
+static void
+_arrived(uint32_t b, const cv_index *x)
+{
+    const uint8_t * const p = _block(b);
+    const uint32_t * const at = (const uint32_t *)p + 1;
+    #define P(i) ((const void *)(p + at[i]))
+    _chunk[b] = (chunk_t){
+        .cell = P(0), .face = P(1), .vert = P(2), .cen = P(3), .nrm = P(4), .corner = P(5), .spos = P(6),
+        .snrm = P(7), .snear = P(8), .lstart = P(9), .lpatch = P(10), .lweight = P(11), .vis = P(12), .spot = P(15),
+        .patch0 = (uint32_t)x->slot * CV_SLOT, .shade0 = b * CV_SHADES, .quads = x->quads, .cells = x->cells, .ix = x
+    };
+
+    _world.at[b] = (cv_loaded){ x, p };
+    _where[x - cv_chunk] = (uint8_t)b;
+}
+
+/* Once a frame: let go of what's no longer wanted, and read what is, soonest first. Returns how many are still to come.
+ * A block let go of is left alone for two frames: the slave may still be reading it. */
+static uint32_t
+_stream(void)
+{
+    const cv_index * const x = &cv_chunk[_goal];
+    _frame++;
+    if (_reading >= 0) {
+        if (disc_poll(SECTORS_A_FRAME) == 0) {
+            if (*(const uint32_t *)_block((uint32_t)_reading) == 0x43415645) _arrived((uint32_t)_reading, _reading_ix);
+            _reading = -1;
+        }
+    }
+    uint32_t want = 0, first = 255;
+    for (uint32_t i = 0; i < x->loads; i++) {
+        const uint32_t c = x->load[i];
+        if (_where[c] != 255) continue;
+        want++;
+        if (first == 255 && !(_reading >= 0 && _reading_ix == &cv_chunk[c])) first = c;
+    }
+    if (_reading >= 0 || first == 255) return want;
+    int32_t free = -1;
+    for (uint32_t b = 0; b < CV_BLOCKS; b++) {
+        if (_chunk[b].ix) {
+            bool keep = false;
+            const uint32_t c = (uint32_t)(_chunk[b].ix - cv_chunk);
+            for (uint32_t i = 0; i < x->loads; i++) keep |= x->load[i] == c;
+            if (keep) continue;
+            _where[c] = 255;
+            _chunk[b].ix = NULL;
+            _world.at[b].ix = NULL;
+            _t_let_go[b] = _frame;
+        } else if (free < 0 && _frame - _t_let_go[b] > 2) free = (int32_t)b;
+    }
+    if (free < 0) return want;
+    _reading = free;
+    _reading_ix = &cv_chunk[first];
+    *(uint32_t *)_block((uint32_t)free) = 0;
+    if (!disc_read(_reading_ix->sector, _block((uint32_t)free), _reading_ix->bytes)) _reading = -1;
+    return want;
+}
+
+/* Is everything that can be seen from the goal here? (Its own list says what to load; the first are what it touches.) */
+static bool
+_ready(void)
+{
+    const cv_index * const x = &cv_chunk[_goal];
+    for (uint32_t i = 0; i < x->loads; i++) if (_where[x->load[i]] == 255) return false;
+    return true;
+}
+
+#ifdef AUTO_WALK
+#define WHERE "  slowest %lu"
+#define WHERE_IS , slowest
+static uint32_t slowest = 99;
+#else
+#define WHERE
+#define WHERE_IS
+#endif
+
+int
+main(void)
+{
+    dbgio_init();
+    dbgio_dev_default_init(DBGIO_DEV_VDP2_ASYNC);
+    dbgio_dev_font_load();
+    dbgio_printf("\x1b[H\x1b[2J");
+    dbgio_flush();
+    _video_init();
+#ifdef BLUE
+    bool blue = true;
+#else
+    bool blue = false;
+#endif
+    _colours_set(blue);
+
+    for (uint32_t q = 0; q < CV_SLOTS * CV_SLOT; q++) _indirect[q] = 0;
+
+    memset(_where, 255, sizeof(_where));
+    dbgio_printf("reading the cave...\n");
+    dbgio_flush();
+    vdp2_sync(); vdp2_sync_wait();
+    if (!disc_open("CAVE.DAT", CV_DAT_BYTES)) {
+        dbgio_printf("CAVE.DAT isn't on this disc\n");
+        dbgio_flush();
+        vdp2_sync();
+        while (true) { }
+    }
+    _sweeps = _slave_up = _go = _gone = 0;
+    SETTLE();
+    cpu_dual_comm_mode_set(CPU_DUAL_ENTRY_ICI);
+    cpu_dual_slave_set(_slave_entry);
+    while (!_slave_up) {
+        cpu_dual_slave_notify();
+        for (volatile uint32_t i = 0; i < 2000; i++) { }
+    }
+    cpu_frt_init(CPU_FRT_CLOCK_DIV_128);                /* 4.77 us a tick */
+    scu_ic_ihr_set(SCU_IC_INTERRUPT_SPRITE_END, _sprite_end);
+    scu_ic_mask_chg(~SCU_IC_MASK_SPRITE_END, SCU_IC_MASK_NONE);
+
+    smpc_peripheral_digital_t pad;
+    memset(&pad, 0, sizeof(pad));
+    int32_t yaw = CV_START_YAW, state = HELD, fade = 256;
+    cv_walker me = { { CV_START_X, CV_START_Y, CV_START_Z }, 0, true };
+    int32_t eye_y = me.p.y;
+    bool here = false;                                  /* false: waiting for the disc before anything can be shown */
+    uint32_t last = _vblanks, t0 = last, s0 = 0, frames = 0;
+    uint32_t t_move = 0, t_wait = 0, t_build = 0, t_vdp1 = 0, quads = 0;
+    uint16_t was = 0;
+    bool hud = true, table = false;
+    int32_t sv = -1, keep_yaw = 0;
+    vec_t keep_p = me.p;
+    uint32_t keep_goal = 0, waiting = 0, most_missing = 0, missing_frames = 0;
+    uint32_t keep_detail = DETAIL;
+    static survey_t survey[4];
+#ifdef SURVEY
+    sv = 0;
+#endif
+#ifdef NO_HUD
+    hud = false;
+#endif
+#ifdef AT
+    #define STOP(i) ((vec_t){ cv_tour[(i) * 3], cv_tour[(i) * 3 + 1] + 200, cv_tour[(i) * 3 + 2] })
+    me.p = STOP(AT); _goal = cv_tour_chunk[AT];
+    for (int32_t a = 0, best = -0x7FFFFFFF; a < 4096; a += 32) {        /* facing the next stop */
+        const int32_t d = ((STOP(AT + 1).x - me.p.x) >> 3) * _sin(a) + ((STOP(AT + 1).z - me.p.z) >> 3) * _cos(a);
+        if (d > best) { best = d; yaw = a; }
+    }
+#endif
+#ifndef AT
+    #define STOP(i) ((vec_t){ cv_tour[(i) * 3], cv_tour[(i) * 3 + 1] + 200, cv_tour[(i) * 3 + 2] })
+#endif
+
+    while (true) {
+        smpc_peripheral_process();
+        smpc_peripheral_digital_port(1, &pad);
+        const uint16_t b = pad.pressed.raw, hit = b & ~was;     /* libyaul: "pressed" = down now */
+        was = b;
+        const uint32_t now = _vblanks;
+        int32_t dt = (int32_t)(now - last);
+        last = now;
+        if (dt < 1) dt = 1;
+        if (dt > 6) dt = 6;
+
+        int32_t fwd = 0, side = 0;                              /* 3 m/s, and 2.4 sideways */
+        if (b & PERIPHERAL_DIGITAL_UP) fwd += 51;
+        if (b & PERIPHERAL_DIGITAL_DOWN) fwd -= 40;
+        if (b & PERIPHERAL_DIGITAL_L) side -= 40;
+        if (b & PERIPHERAL_DIGITAL_R) side += 40;
+        if (b & PERIPHERAL_DIGITAL_LEFT) yaw -= 22 * dt;
+        if (b & PERIPHERAL_DIGITAL_RIGHT) yaw += 22 * dt;
+        if (hit & PERIPHERAL_DIGITAL_B) _detail = (_detail + 1) & 3;
+        if (hit & PERIPHERAL_DIGITAL_X) { blue = !blue; _colours_set(blue); }
+        if (hit & PERIPHERAL_DIGITAL_START) {
+            hud = !hud;
+            if (!hud) { dbgio_printf("\x1b[H\x1b[2J"); dbgio_flush(); vdp2_sync(); }
+        }
+        bool shoot = (hit & (PERIPHERAL_DIGITAL_A | PERIPHERAL_DIGITAL_C)) != 0;
+#ifdef AUTO_SHOOT
+        shoot = true;
+#endif
+#ifdef HOLD_YAW
+        yaw = HOLD_YAW;
+#endif
+        if (table && hit) table = false;
+        if (sv < 0 && (hit & PERIPHERAL_DIGITAL_Y) && state == HELD) { sv = 0; keep_p = me.p; keep_yaw = yaw; keep_detail = _detail; keep_goal = _goal; }
+        if (sv >= 0) {                                          /* each stop, four ways, at each detail */
+            const uint32_t stop = (uint32_t)sv / 16;
+            if (sv % 16 == 0 && _goal != cv_tour_chunk[stop]) { _goal = cv_tour_chunk[stop]; here = false; }
+            me = (cv_walker){ STOP(stop), 0, true };
+            yaw = ((sv >> 2) & 3) * 1024 + 300;
+            _detail = (uint32_t)sv & 3;
+            shoot = false;
+            fwd = side = 0;
+        }
+#ifdef AUTO_WALK
+        {
+#ifdef AT
+            static uint32_t next = AT + 1;
+#else
+            static uint32_t next = 1;
+#endif
+            static vec_t was_at;
+            static int32_t stuck = 0, still = 0;                /* round anything in the way */
+            const int32_t mx = me.p.x - was_at.x, mz = me.p.z - was_at.z;
+            still = here && mx * mx + mz * mz < 400 * dt * dt ? still + dt : 0;
+            was_at = me.p;
+            if (still > 20) { stuck = 70; still = 0; }
+            if (stuck > 0) { stuck -= dt; side = 40; }
+            const int32_t dx = (STOP(next).x - me.p.x) >> 4, dz = (STOP(next).z - me.p.z) >> 4;
+            if (dx * dx + dz * dz < 50 * 50 && next < CV_TOUR - 1) next++;
+            /* turn whichever way brings the stop to dead ahead */
+            const int32_t across = dx * _cos(yaw) - dz * _sin(yaw), ahead = dx * _sin(yaw) + dz * _cos(yaw);
+            if (ahead < 0 || across > ahead / 16 || -across > ahead / 16) yaw += (across > 0 ? 22 : -22) * dt;
+            if (ahead > 0 && (across < 0 ? -across : across) < ahead) fwd = 51;
+        }
+#endif
+
+        waiting = _stream();
+        if (!here) {
+            if (!_ready()) { vdp2_sync(); vdp2_sync_wait(); continue; }
+            here = true;
+            _world.here = _where[_goal];
+            _world.spot = 0;
+            for (int32_t i = 0; i < 60 && me.falling; i++) cv_walk(&_world, &me, 0, 0);
+            eye_y = me.p.y;
+        }
+
+        const uint16_t f0 = cpu_frt_count_get();
+        const int32_t s = _sin(yaw), c = _cos(yaw);
+        _s14 = s << 14;
+        _c14 = c << 14;
+        if (sv < 0)
+            for (int32_t i = 0; i < dt; i++) cv_walk(&_world, &me, (s * fwd + c * side) >> 14, (c * fwd - s * side) >> 14);
+        const vec_t hip = { me.p.x, me.p.y + 768, me.p.z };
+        const uint32_t in = cv_find(&_world, hip, &_world.spot);
+        if (in != _world.here) { _world.here = in; _goal = (uint32_t)(_chunk[in].ix - cv_chunk); }
+        eye_y = me.falling ? me.p.y : eye_y + (me.p.y - eye_y) / 2;     /* knees */
+        _cam = (vec_t){ me.p.x, eye_y + EYE, me.p.z };
+
+        if (state == HELD || state == LIGHTING) {               /* 0.35 right, 0.25 down, 0.5 forward */
+            _light.x = _cam.x + ((c * 358 + s * 512) >> 14);
+            _light.y = _cam.y - 256;
+            _light.z = _cam.z + ((c * 512 - s * 358) >> 14);
+            for (uint32_t i = 0; i < 3 && cv_dist(&_world, _light) < 200; i++) {    /* not into the wall you're up against */
+                _light.x = (_light.x + _cam.x) / 2;
+                _light.z = (_light.z + _cam.z) / 2;
+            }
+        }
+        if (state == HELD && shoot) {                           /* 26 m/s */
+            state = FLYING;
+            _vel.x = (s * 444) >> 14; _vel.y = 10; _vel.z = (c * 444) >> 14;
+        } else if (state == FLYING) {
+            for (int32_t i = 0; i < dt * 2 && state == FLYING; i++) {
+                const vec_t n = { _light.x + _vel.x / 2, _light.y + _vel.y / 2, _light.z + _vel.z / 2 };
+                if (cv_dist(&_world, n) < 80) { state = OUT; fade = 256; } else _light = n;
+            }
+            static int32_t fall = 0;
+            fall += dt;
+            while (fall >= 4) { _vel.y -= 3; fall -= 4; }       /* 2.5 m/s2: it's an arrow, not a stone */
+        } else if (state == OUT) {
+            fade -= 24 * dt;
+            if (fade <= 0) { fade = 0; state = LIGHTING; }
+        } else if (state == LIGHTING) {
+            fade += 14 * dt;
+            if (fade >= 256) { fade = 256; state = HELD; }
+        }
+        _bright = (uint32_t)fade;
+#ifdef BRIGHT
+        _bright = BRIGHT;
+#elif !defined AT
+        _bright = (_bright * (uint32_t)(256 + ((_sin((int32_t)(now * 142)) * 18 + _sin((int32_t)(now * 323)) * 13) >> 14))) >> 8;
+#endif
+#ifdef HOLD_LIGHT        /* a flying arrow, stopped */
+        _light = (vec_t){ _cam.x + ((s * (HOLD_LIGHT * 1024 / 16)) >> 10), _cam.y, _cam.z + ((c * (HOLD_LIGHT * 1024 / 16)) >> 10) };
+#endif
+        const int32_t lx = (_light.x - _cam.x) << 4, lz = (_light.z - _cam.z) << 4;
+        _light_cam.x = _mulhi(lx, _c14) - _mulhi(lz, _s14);
+        _light_cam.y = _light.y - _cam.y;
+        _light_cam.z = _mulhi(lx, _s14) + _mulhi(lz, _c14);
+
+        const uint32_t missing = _choose();
+        if (missing) missing_frames++;
+        if (missing > most_missing) most_missing = missing;
+        _stamp = _stamp % 32767 + 1;
+        const uint16_t f1 = cpu_frt_count_get();
+        t_wait += _do_job();
+        quads = _half[0].quads + _half[1].quads;
+        _finish();
+        const uint16_t f2 = cpu_frt_count_get();
+        t_move += (uint16_t)(f1 - f0);
+        t_build += (uint16_t)(f2 - f1);
+
+        vdp1_sync_wait();
+        static uint16_t t_start = 0;
+        const uint32_t took = _drawn ? (uint16_t)(_t_drawn - t_start) : 0;
+        t_vdp1 += took;
+        if (sv >= 0) {
+            static uint32_t before = 0;
+            survey_t * const w = &survey[_detail], * const y = &survey[before];
+            const uint32_t cpu = (uint16_t)(f2 - f0);
+            if (sv == 0) memset(survey, 0, sizeof(survey));
+            else {                                              /* the draw time is the frame before's */
+                y->draw += took;
+                if (took > y->draw_max) y->draw_max = took;
+            }
+            before = _detail;
+            w->cpu += cpu; w->quads += quads;
+            if (cpu > w->cpu_max) { w->cpu_max = cpu; w->at = (uint32_t)sv >> 2; }
+            if (quads > w->quads_max) w->quads_max = quads;
+            if (++sv == SURVEY_FRAMES * 4) {
+                sv = -1; table = true;
+                me = (cv_walker){ keep_p, 0, true }; yaw = keep_yaw; _detail = keep_detail;
+                if (_goal != keep_goal) { _goal = keep_goal; here = false; }
+                dbgio_printf("\x1b[H\x1b[2JSURVEY         average   worst\n");
+                for (uint32_t d = 0; d < 4; d++) {
+                    const survey_t *e = &survey[d];
+                    #define N SURVEY_FRAMES
+                    #define US(t) ((t) * 477 / 100)
+                    dbgio_printf("detail %lu quads %6lu  %6lu\n   draw us    %6lu  %6lu\n   cpu us     %6lu  %6lu at %lu.%lu\n",
+                                 d, e->quads / N, e->quads_max, US(e->draw / (N - 1)), US(e->draw_max), US(e->cpu / N), US(e->cpu_max), e->at / 4, e->at % 4);
+                }
+                dbgio_printf("any button: back\n");
+                dbgio_flush();
+                vdp2_sync();
+            }
+        }
+        vdp1_sync_cmdt_list_put(&_list, 0);
+        vdp1_sync_put_wait();
+        volatile uint32_t *o = (volatile uint32_t *)&_vram.gouraud_base[4 + FIRST];
+        for (uint32_t i = FIRST; i < _ncmd; i++) { *o++ = _gt[i][0]; *o++ = _gt[i][1]; }
+        _drawn = false;
+        t_start = cpu_frt_count_get();
+        vdp1_sync_render();
+        vdp1_sync();
+
+        frames++;
+        const uint32_t el = _vblanks - t0;
+        if (el >= 60) {
+            const uint32_t sw = _sweeps;
+#ifdef AUTO_WALK
+            if (here && frames > 5 && (frames * 60 + el / 2) / el < slowest) slowest = (frames * 60 + el / 2) / el;
+#endif
+            /* tenths of a millisecond a frame: 1 tick = 4.77 us */
+            #define MS10(t) ((t) * 477 / (frames * 10000))
+            const uint32_t wt = MS10(t_wait), l = MS10(t_move), bu = MS10(t_build), v = MS10(t_vdp1);
+            if (hud && !table) {
+                dbgio_printf("\x1b[H\x1b[2J%lu fps  %lu quads  detail %lu (B)\n"
+                             "draw %lu.%lu ms  cpu %lu.%lu (wait %lu.%lu)\n"
+                             "bounce %lu/s  cells %lu  X black=%s\n"
+                             "%s%s  late %lu (%lu)" WHERE "\n",
+                             (frames * 60 + el / 2) / el, quads, _detail, v / 10, v % 10, (l + bu) / 10, (l + bu) % 10, wt / 10, wt % 10,
+                             (sw - s0) * 60 / el, _nseen, blue ? "BLUE" : "BLACK",
+                             _chunk[_world.here].ix->name, waiting ? "  reading" : "", missing_frames, most_missing WHERE_IS);
+                dbgio_flush();
+                vdp2_sync();
+            }
+            s0 = sw; t0 += el; frames = 0;
+            t_move = t_wait = t_build = t_vdp1 = 0;
+        }
+    }
+    return 0;
+}
+
+void
+user_init(void)
+{
+    smpc_peripheral_init();
+    vdp2_tvmd_display_res_set(VDP2_TVMD_INTERLACE_NONE, VDP2_TVMD_HORZ_NORMAL_A, VDP2_TVMD_VERT_224);
+    vdp2_cram_mode_set(1);                              /* 2048 colours, 15-bit */
+    vdp2_scrn_back_color_set(VDP2_VRAM_ADDR(3, 0x01FFFE), RGB1555(1, 0, 0, 0));
+    vdp2_sprite_priority_set(0, 6);
+    vdp_sync_vblank_out_set(_vblank_out, NULL);
+    vdp2_tvmd_display_set();
+    vdp2_sync();
+    vdp2_sync_wait();
+}

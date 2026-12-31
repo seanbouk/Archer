@@ -1,0 +1,24 @@
+# The first cave. Metres; y is the height of the floor. Everything else (the winding, the rock, the mesh,
+# the light, how it's cut up for the disc) is made from this by tools/cave/make_cave.py.
+#
+#   node <name> <x> <y> <z>  r=<radius> h=<height> pillars=<n>
+#   tunnel <a> <b>  r=<radius> wiggle=<metres it strays> via=<x,y,z>
+#   drop <a> <b>    a tunnel that comes out high in b's wall: a ledge you can drop from, but not climb
+seed 7
+
+node start     0   0   0   r=3.2 h=3.6
+node fork      5  -1  21   r=3.4 h=3.8
+node cavern   12  -6  50   r=9.5 h=8.5 pillars=4
+node gallery -17  -3  33   r=4   h=4.5 pillars=1
+node well    -15  -6  59   r=3.4 h=5
+node den      40  -8  60   r=6   h=5.5
+node bend     41  -4  32   r=3   h=3.6
+
+tunnel start   fork     wiggle=1.6
+drop   fork    cavern   wiggle=1
+tunnel fork    gallery  wiggle=1.6
+tunnel gallery well     wiggle=1.5
+tunnel well    cavern   wiggle=1
+tunnel cavern  den      wiggle=1
+tunnel den     bend     wiggle=1.4
+tunnel bend    start    wiggle=1.4 via=26,-1,8

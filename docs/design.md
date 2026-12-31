@@ -4,13 +4,16 @@ A Saturn game set in a cave system, lit by exactly one light: a flaming arrow no
 
 - You carry the arrow as a torch.
 - When you shoot it, you watch the light streak away until it hits something and goes out. Then you light another.
-- The genre is undecided. The current lean is a roguelike survival game.
+- **The game (31 Dec 2026):** escape the cave, as horror.
+  - One connected map, laid out like a 3D Metroid. No ladders: you can always walk out of anywhere, if by the long way round.
+  - The plain arrow never runs out. Special arrows are limited.
+  - Spiders, bats and the odd ghost. Now and then something bigger ends a "level": it stays put and spawns other things.
 
 It builds on the radiance lighting from *A Christmas Carol*. Read these first:
 - `C:\Users\Sean\Downloads\Christmas Carol\docs\lighting\README.md`: how it works, what it costs, and lessons learned.
 - The same folder's `ideas.md`, idea 3: the true multiply towards black, the VDP2 facts checked against the manual, and the palette-bank alternative.
 
-So far there are PC mock-ups and Saturn test discs, no game. Each section ends with what to test; the spike order at the end says what's done.
+So far there are PC mock-ups and Saturn test discs, and a cave to walk about in (spike 6), no game. Each section ends with what to test; the spike order at the end says what's done.
 
 ---
 
@@ -209,6 +212,8 @@ The original plan is kept below for reference.
 ---
 
 ## 4. A random cave you can bake: prefab chunks with portals
+
+> **Built, differently (spike 6).** The map is fixed, not random, so nothing here needs prefabs or portals: the whole cave is generated and baked at once from a short text file, then cut into chunks. Links between chunks are exact. What follows is kept in case random levels come back.
 
 **Yes, chunks work.** This is how many roguelikes build levels (Spelunky's room templates, for example).
 
@@ -450,6 +455,30 @@ This leans towards horror: the moment of darkness after each shot is where the f
      | 3 | 642 | 14.4 ms | 32.7 ms |
 
    - That was palettes mode on one CPU. **With gouraud and both CPUs** (as in spike 4 above), the worst frames are 13.0, 13.9, 16.5 and 26.0 ms of CPU at details 0-3, against 20.4, 22.3, 27.6 and 44.9 on one. The water's own light (up to 3.6 ms) is still the master's.
-6. **One hand-made cave:** walking, shooting, live direct light, bounce, and grid shadows for the flying arrow, timed on the slave. **Decision point: is shooting your only light fun?**
-7. **Chunks:** three joined by portals, against a bake of all three together.
-8. **Then the game:** creatures, sound, arrows as a resource, random levels. Plan it after 6.
+6. **The first cave** (`saturn/cave`, `tools/cave`, `levels/first.txt`), in steps:
+   1. **The cave, and walking: built; passes in Mednafen, not yet run on the real Saturn.** See below.
+   2. **Shooting, and shadows from the flying arrow.** First to settle: the 3D artwork, light on the hands and bow, animation and controls. **Decision point: is shooting your only light fun?**
+   3. **Creatures,** then **the sound engine.**
+
+   **Nodes and tunnels.** A level is a text file: nodes (a place, a radius, a height, pillars) and the tunnels between them. `tools/cave/make_cave.py` makes everything else, in half a minute.
+   - **Shape:** a smooth union of round shapes, roughened, meshed by dual contouring at about a metre a quad. Any junction works, and floor and wall share corners exactly. A `drop` is a tunnel that comes out high in a wall: a ledge to jump from.
+   - **Chunks:** each node or 11 m of tunnel is one block in `CAVE.DAT` (51 KB on average, 80 at most): mesh, bounce links, a half-metre distance field for collision, and lists of what can be seen. The first cave is 27 chunks, 1.4 MB: more than fits in memory.
+   - **Streaming:** 14 chunks are in memory, chosen by a list in each. Walking the whole loop non-stop, nothing near enough to be lit was ever late.
+   - **Light across chunks needs no patching up.** Each has a slot in the light arrays that nothing loaded beside it shares, so its links are right the moment it's read.
+   - **You can always walk out:** `tools/cave/walk_test.c` runs the game's own walking code from every place you can get to (5,056) and checks each has a way to every node. Run it after changing a level.
+   - `build/cave-map.png` is the map.
+
+   **Floors and walls.** The flicker where they met wasn't a gap. The VDP1 paints both quads along a shared edge, and which was last could change as you moved.
+   - Drawing all floors after all walls is far worse: about 2,000 wrong pixels a view against 30, as far floors cover near walls (measured against a depth buffer, `tools/cave/look.py`).
+   - Instead a floor counts as 25 cm nearer than it is, so it always wins its own edge and never covers a wall in front.
+   - Splitting badly bent quads into triangles took the 30 down to 4.
+
+   **Speed** (Mednafen, detail 2, four ways from 87 stops): 13 ms of CPU on average. The worst view, into the cavern from the west, is 31 ms standing still and 36 in the survey, which jumps about. The slowest second of a walk round was 30 fps. VDP1 draw is 10 ms on average, 15 at worst.
+   - Drawing is by cell (about 40 quads): the list for this 10 m2 of floor, then the view, then the dark. Each CPU takes whole cells, shared out by cost, and works in its own cache.
+   - Rock over 8 m from the flame is relit every fourth frame.
+   - Where the worst frame goes: splitting near quads 9 ms, lighting and listing the rest 9, turning corners 7, finding which quads face you 3, choosing cells 2.
+   - Low work RAM costs only about 1 ms against high, so chunks live there and high stays free.
+   - The bounce gets 5 to 20 rounds a second, and 1 to 5 in the worst views.
+
+7. ~~Chunks joined by portals~~: not needed, see 6.
+8. **Then the game.** Plan it after 6.

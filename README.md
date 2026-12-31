@@ -13,7 +13,13 @@ There's no game yet, only spikes. Start with [docs/design.md](docs/design.md): t
     python tools/boot/make_data.py private/sim/textures.json saturn/boot/gen
     wsl -d Ubuntu-24.04 -- bash saturn/build.sh boot
 
-- **Emulator:** double-click `TEST.bat` in the root (Mednafen). Every build rewrites it to run the disc just built. Each disc also gets its own: `TEST-tunnel.bat`, `TEST-water.bat`.
+The cave (`saturn/cave`) is made from a text file of nodes and tunnels, and its walk test checks you can always get out:
+
+    python tools/cave/make_cave.py levels/first.txt private/sim/textures.json saturn/cave
+    wsl -d Ubuntu-24.04 -- bash saturn/build.sh cave
+    wsl -d Ubuntu-24.04 -- bash tools/cave/walk_test.sh
+
+- **Emulator:** double-click `TEST.bat` in the root (Mednafen). Every build rewrites it to run the disc just built. Each disc also gets its own: `TEST-tunnel.bat`, `TEST-water.bat`, `TEST-cave.bat`.
 - **Real Saturn:** `build/saturn/sat/boot-<date>-<time>.bin` and `.cue` on the Satiator. Every build gets a new name, so the Saturn can't load an old one from a cache.
 - **What you should see:** PASS; one texture at 32 brightnesses, fading evenly to near black; a strip going from black to full orange; and a tunnel, unrolled flat, with an arrow's light sweeping along it and no missing blocks. A holds the arrow, left and right move it, B puts it out.
 

@@ -12,7 +12,7 @@ source "$HOME/.yaul.env"
 
 mkdir -p "$WORK"
 rsync -a --delete --exclude build/ "$REPO/saturn/$PROGRAM/" "$WORK/$PROGRAM/"
-cp "$REPO"/src/lighting/*.c "$REPO"/src/lighting/*.h "$WORK/$PROGRAM/"
+cp "$REPO"/src/lighting/*.c "$REPO"/src/lighting/*.h "$REPO"/src/cave/*.c "$REPO"/src/cave/*.h "$WORK/$PROGRAM/"
 # rsync keeps mtimes and make has no header dependencies: rebuild everything (counts in gen/ size main.c's arrays)
 touch "$WORK/$PROGRAM"/*.c "$WORK/$PROGRAM"/gen/* 2>/dev/null || true
 
