@@ -30,7 +30,7 @@ NOCK = BOW + V((0, -BRACE, REST))
 ARROW = 0.70
 FULL = 0.33                     # how far the string is pulled at full draw
 HOOK, HOOK_AT = 0.036, -0.012         # the string bends above the top finger and below the bottom one: half the gap, and its middle from the nock
-GRIP_R = V((0.022, -0.100, -0.012))         # wrist from the nock: the string runs up the middle of the curled fingers, so it's hidden from every side
+GRIP_R = V((0.026, -0.080, -0.012))         # wrist from the nock: the string's in the crook of the fingers. He sees it lying across them; from outside the hand hides it
 GRIP_L = V((-0.030, -0.088, -0.012))        # and from the bow's grip
 
 
@@ -159,8 +159,28 @@ def body_mesh():
         m.loft([c(-.15, FLOOR + .040, .045, .056), c(-.04, FLOOR + .048, .056, .068), c(.06, FLOOR + .030, .060, .042), c(.12, FLOOR + .022, .045, .031)], "leather", (True, True))
         a = lambda y, r: m.ring(V((s * (AX - .03 + y), AY, AZ + .012)), V((0, r, 0)), V((0, 0, r * 1.05)), 6, {"shoulder" + S: 1})
         m.loft([a(-.05, .075), a(.03, .070), a(.075, .045)], "sleeve", (True, True))
-    q = m.ring(V((.10, -.215, -.52)), V((.045, 0, 0)), V((0, .035, 0)), 6, {"chest": 1}); q2 = m.ring(V((.17, -.215, -.12)), V((.05, 0, 0)), V((0, .04, 0)), 6, {"chest": 1})
-    m.loft([q, q2], "leather", (True, False))                  # the quiver
+    b = [R(0, -.08, z, .163, .118, {"hips": .7, "spine": .3}) for z in (-.575, -.535)]
+    m.loft(b, "rag")                                           # the belt
+    return m
+
+
+MOUTH, BUTT = V((.225, .07, -.545)), V((.235, -.39, -.825))        # the quiver's two ends: on the belt at his right hip, open end forward
+QUP = (MOUTH - BUTT).normalized()
+SPARE = MOUTH + QUP * .15 + V((-.008, 0, .012))                # the nock of the arrow he'll take
+
+
+def quiver_mesh():
+    m = Mesh("quiver"); w = {"quiver": 1}
+    X = V((1, 0, 0)); Y = QUP.cross(X).normalized()
+    R = lambda k, r: m.ring(BUTT.lerp(MOUTH, k), X * r, Y * r, 8, w)
+    m.loft([R(0, .043), R(.05, .046), R(.93, .046), R(.94, .050), R(1, .050), R(1, .040), R(.9, .038)], ["leather", "leather", "rag", "rag", "rag", "rag"], (True, True))
+    for x, y, d in ((-.018, .012, .0), (.016, .016, -.02), (.0, -.018, -.01), (.022, -.006, .012)):     # a few arrows, feathers out
+        a = MOUTH + X * x + Y * y; r4 = lambda k, r: m.ring(a + QUP * k, X * r, Y * r, 4, w)
+        m.loft([r4(-.05, .0045), r4(.15 + d, .0045)], "wood", (False, True))
+        for t in (90, 210, 330):
+            e = X * math.cos(rad(t)) + Y * math.sin(rad(t)); i = len(m.v)
+            for k, q in ((.128, .004), (.05, .004), (.065, .014), (.12, .019)): m.v.append(a + QUP * (k + d) + e * q); m.w.append(w)
+            m.f.append((i, i + 1, i + 2, i + 3)); m.m.append("feather")
     return m
 
 
@@ -184,6 +204,7 @@ F = V((0, 1, 0))
 bone("root", (0, -.1, -.5), (0, .0, -.5), deform=False)
 # hips - spine - neck, and on the neck the head and (so it can turn without taking your eyes with it) the chest
 bone("hips", (0, -.08, HIP), (0, -.08, -.54), "root", F)
+bone("quiver", MOUTH.lerp(BUTT, .25), MOUTH.lerp(BUTT, .25) + F * .06, "hips")
 bone("spine", (0, -.08, -.54), (0, -.07, -.40), "hips", F)
 bone("torso", (0, -.07, -.40), (0, -.07, -.20), "spine", F, deform=False)
 bone("chest", (0, -.07, -.40), (0, -.07, -.20), "torso", F)
@@ -265,7 +286,7 @@ for n in ("up", "low"):
         v = d.variables.new(); v.name = "y"; v.type = "SINGLE_PROP"; v.targets[0].id = rig; v.targets[0].data_path = 'pose.bones["draw"].location[1]'
         d.expression = f"{sgn}*({k1:.4f}*-y+{k2:.4f}*y*y)"
 
-man = body_mesh().make(rig)
+man = body_mesh().make(rig); quiver = quiver_mesh().make(rig)
 obs = [arm_mesh(1).make(rig), arm_mesh(-1).make(rig), bow_mesh().make(rig), arrow_mesh().make(rig)]
 
 # ---------------------------------------------------------------- the eye, the cave, the light
@@ -385,7 +406,7 @@ fingers(".R", 110, 58, 82, -8, 0); fingers(".R", 111, 18, 22, 6, 4)
 key("draw", 111, (0, .025, 0)); key("draw", 112, (0, -.018, 0)); key("draw", 113, (0, .010, 0)); key("draw", 115, (0, -.004, 0)); key("draw", 118, (0, 0, 0))
 bow_at(112, V(AIM["at"]) + V((.004, .035, -.004)), -2, 13, 1.5); bow_at(118, V(AIM["at"]) + V((-.01, .045, -.03)), -15, 20, 0); bow_at(132, (-.10, .57, -.18), -4, 38, 2)
 hold("hand_ik.R", "on string", 110, 1); hold("hand_ik.R", "on string", 111, 0)
-aimR = V(AIM["at"]) + V((.02, -BRACE - FULL - .100, .02))
+aimR = V(AIM["at"]) + V((.02, -BRACE - FULL - .080, .02))
 right_at(110, aimR, 1.5, 14, 2.5); right_at(113, aimR + V((.055, -.075, .015)), 8, 22, -14); right_at(122, aimR + V((.13, -.08, -.05)), 20, 25, -20)
 fingers(".R", 120, 30, 34, 4, 2)
 # the arrow leaves on its own: 26 m/s, until it meets the wall
@@ -398,21 +419,36 @@ for i in range(flight + 1):
     b.location = a0 + V((-.0, i * 26 / 30 * 1.0 + .3, -.0008 * i * i)) - NOCK; b.rotation_euler = (rad(1.5 - .15 * i), 0, rad(1.0))
     b.keyframe_insert("location", frame=f); b.keyframe_insert("rotation_euler", frame=f)
 HITF = 111 + flight
-# dark. A new arrow from over the shoulder; its head's struck down the flint on the bow; it's nocked as it catches
+# dark. A new arrow from the hip: fingers down onto a nock, elbow high; out along the quiver, and round underneath to
+# point forwards. The arrow turns between his fingers on the way. Its head's struck on the flint; it's nocked as it catches
 D = HITF + 14
 mark("dark", HITF + 5); mark("new arrow", D)
-right_at(D, V((.20, .10, -.30)), 25, 20, 0); right_at(D + 9, V((.21, -.12, .02)), -115, 0, 0); fingers(".R", D + 7, 20, 25, 4, 2); fingers(".R", D + 10, 62, 82, -8, 0)
+OUT_E = V((1.0, -.25, .45))
+
+
+def nock_at(f, nock, pitch, cant, yaw, arrow):
+    """the hand with the nock in its fingers there; arrow: which way that points, up from straight ahead"""
+    q = Matrix.Rotation(rad(yaw), 3, "Z") @ Matrix.Rotation(rad(pitch), 3, "X") @ Matrix.Rotation(rad(cant), 3, "Y")
+    right_at(f, V(nock) + q @ GRIP_R, pitch, cant, yaw)
+    key("arrow_in_hand", f, rot=(arrow - pitch, 0, 0))
+
+
+INQ = -180 + math.degrees(math.asin(QUP.z))                     # an arrow in the quiver points back and down
+nock_at(D, SPARE + V((.01, .05, .14)), -45, 0, 0, INQ); nock_at(D + 6, SPARE + V((0, .015, .035)), -78, 0, 0, INQ); nock_at(D + 8, SPARE, -80, 0, 0, INQ); nock_at(D + 10, SPARE, -80, 0, 0, INQ)
+fingers(".R", D + 5, 15, 20, 6, 2); fingers(".R", D + 7, 15, 20, 6, 2); fingers(".R", D + 10, 58, 82, -8, 0)
 hold("arrow", "in hand", D + 8, 0); hold("arrow", "in hand", D + 9, 1)
-right_at(D + 14, V((.23, .02, .26)), -85, 10, 0)
-STRIKE = D + 23
-bow_at(D + 6, (-.10, .50, -.21), 6, 42, 3); bow_at(STRIKE - 3, (-.10, .47, -.19), 8, 40, 3); bow_at(STRIKE + 2, (-.105, .49, -.20), 6, 42, 3)
+nock_at(D + 14, SPARE + QUP * .24 + V((.02, 0, .02)), -62, 0, 0, INQ + 4); nock_at(D + 18, V((.30, .30, -.10)), -40, 0, 0, -108)
+elbow_r(D - 4, LOW); elbow_r(D + 6, OUT_E); elbow_r(D + 18, OUT_E)
+STRIKE = D + 26
+key("arrow_in_hand", STRIKE - 4, rot=(0, 0, 0)); elbow_r(STRIKE - 2, LOW)
+key("arrow_in_hand", 1, rot=(0, 0, 0)); bow_at(D + 6, (-.10, .50, -.21), 6, 42, 3); bow_at(STRIKE - 3, (-.10, .57, -.19), 8, 40, 3); bow_at(STRIKE + 2, (-.105, .585, -.20), 6, 42, 3)
 # the head just past the flint, then sharply forward along it
-flint = V((-.045, .47, -.105))
+flint = V((-.045, .57, -.105))
 def head_at(f, h, pitch, yaw, cant=25):
     """put the arrow's head at h, pointing (pitch, yaw), by moving the hand that holds it"""
     q = Matrix.Rotation(rad(yaw), 3, "Z") @ Matrix.Rotation(rad(pitch), 3, "X") @ Matrix.Rotation(rad(cant), 3, "Y")
     right_at(f, V(h) - q @ (V((0, ARROW, 0)) - GRIP_R), pitch, cant, yaw)
-head_at(STRIKE - 4, flint + V((.02, -.05, .05)), 24, 22); head_at(STRIKE - 1, flint + V((.0, -.02, .0)), 20, 20); head_at(STRIKE + 2, flint + V((-.02, .16, -.02)), 14, 12)
+head_at(STRIKE - 4, flint + V((.02, -.05, .05)), 20, 34); head_at(STRIKE - 1, flint + V((.0, -.02, .0)), 17, 32); head_at(STRIKE + 2, flint + V((-.02, .16, -.02)), 13, 20)
 mark("strike", STRIKE)
 NOCKED = STRIKE + 13
 right_at(NOCKED - 3, V((-.03, .20, -.24)), 11, 48, 4)
@@ -502,6 +538,11 @@ for i in range(N + 1):
         bpy.context.view_layer.update()
         z += FLOOR + air - lowest()
     KEEP["z"] = z; floor_at[i] = round(z, 3)
+    qm = P["hips"].matrix @ P["hips"].bone.matrix_local.inverted(); pv = MOUTH.lerp(BUTT, .25)
+    def clear(t):
+        r = Matrix.Rotation(rad(t), 3, "X"); return min((qm @ (pv + r @ (e - pv))).z for e in (BUTT, MOUTH + QUP * .15)) > FLOOR + .05
+    t = next((t for d in range(0, 180, 4) for t in (KEEP.get("t", 0) * .8 - d, KEEP.get("t", 0) * .8 + d) if clear(t)), 0)
+    KEEP["t"] = t; turn(f, "quiver", (t if 0 < i < N else 0, "X"))
 place(ROLL + N, KEEP["z"])
 hips.keyframe_insert("location", frame=END); hips.keyframe_insert("rotation_quaternion", frame=END)
 bow_at(ROLL + N + 9, IDLE["at"], IDLE["pitch"], IDLE["cant"], IDLE["yaw"], .015)
@@ -530,7 +571,7 @@ for k in ("date", "time", "render_time", "camera", "scene", "filename", "lens", 
 scene.render.use_stamp_frame = scene.render.use_stamp_marker = True; scene.render.stamp_font_size = 16
 # only what you'd pose is on show; the rest is in a hidden group
 ctl, rest = arm.collections.new("controls"), arm.collections.new("the rest")
-for b in arm.bones: (ctl if b.name in ("bow", "draw", "hand_ik.R", "arrow", "hips", "spine", "torso", "chest", "head", "shoulder.L", "shoulder.R", "elbow.L", "elbow.R", "thigh.L", "thigh.R", "shin.L", "shin.R", "foot.L", "foot.R") or b.name[:7] in ("fingers", "thumb1.", "thumb2.") else rest).assign(b)
+for b in arm.bones: (ctl if b.name in ("bow", "draw", "hand_ik.R", "arrow", "arrow_in_hand", "quiver", "hips", "spine", "torso", "chest", "head", "shoulder.L", "shoulder.R", "elbow.L", "elbow.R", "thigh.L", "thigh.R", "shin.L", "shin.R", "foot.L", "foot.R") or b.name[:7] in ("fingers", "thumb1.", "thumb2.") else rest).assign(b)
 rest.is_visible = False
 rig.show_in_front = True; arm.display_type = "STICK"
 bpy.ops.object.mode_set(mode="OBJECT")

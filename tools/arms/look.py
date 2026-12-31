@@ -10,10 +10,10 @@ a = sys.argv[sys.argv.index("--") + 1:]
 s = bpy.context.scene; ob = bpy.data.objects
 if "bright" in a: s.world.node_tree.nodes["Background"].inputs[0].default_value = (.35, .37, .42, 1)
 outside = [v for v in ("side", "far", "front") if v in a]
-ob["body"].hide_render = not outside
+ob["body"].hide_render = ob["quiver"].hide_render = not outside
 if outside:
     c = ob.new("outside", bpy.data.cameras.new("outside")); s.collection.objects.link(c); s.camera = c; ob["cave"].hide_render = True
-    at, to = dict(side=((1.5, -.35, .35), (0, .2, -.02)), far=((4.6, .2, -.35), (0, 1.0, -.72)), front=((3.0, 4.2, .2), (0, 1.0, -.75)))[outside[0]]
+    at, to = dict(side=((1.75, -.45, .25), (0, .2, -.2)), far=((4.6, .2, -.35), (0, 1.0, -.72)), front=((3.0, 4.2, .2), (0, 1.0, -.75)))[outside[0]]
     c.location = at; c.rotation_euler = (Vector(to) - Vector(at)).to_track_quat("-Z", "Y").to_euler(); c.data.clip_start = .3
     c.data.angle = math.radians(40)
     if "side" not in a:

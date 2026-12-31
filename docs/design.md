@@ -416,12 +416,13 @@ This leans towards horror: the moment of darkness after each shot is where the f
 - The flame is Christmas Carol's candle, noisier, and nothing else glows.
 - **The draw is one long pull**, quick at first, then slower and slower, never quite stopping: it has to look like power building. No hold, no anchor.
 - The bow sits to the right when drawn, clear of the middle of the screen.
-- The string bends at two points, above and below the fingers, and runs through the middle of them, so it never shows over the hand.
+- The string bends at two points, above and below the fingers, and lies in the crook of them: he sees it across his fingers, and from outside the hand hides it.
 - The whole body is rigged, though the game only draws the arms: the chest and shoulder do the pulling, and the elbow ends up high and in line with the arrow.
-- **The roll is a dive:** arms out, over on the shoulders, up into a crouch, and round to face behind while standing. About 1.1 s and 2.2 m. The arrow lies across the body, so the flame stays off the ground. The eye rides on the head. (The Saturn build still has the old, simpler roll.)
+- **The roll is a dive:** arms out, over on the shoulders, up into a crouch, and round to face behind while standing. About 1.1 s and 2 m. The arrow lies across the body, so the flame stays off the ground. The eye rides on the head. The game plays the animation's own path for the eye and the flame (`tools/arms/export_motion.py` writes `src/cave/motion.h`; run it after changing the .blend). A roll into a wall keeps the head on this side of it.
+- **The quiver's on his belt, at the right hip,** open end forward. A quiver on the back is for travelling (and Hollywood), and this gives him a look of his own. A new arrow comes up from the hip.
 - A new arrow is struck on a flint in the bow, like a match (agreed).
 
-**Controls.** Modern by default; the pause menu switches to retro. The pad is the second European one (the same as the first Japanese one).
+**Controls.** Modern by default, with up and down inverted (up looks down). The pause menu also has Decaffeinated (modern, but up looks up) and Retro. The pad is the second European one (the same as the first Japanese one).
 
 | | Modern | Retro |
 |---|---|---|
@@ -435,11 +436,12 @@ This leans towards horror: the moment of darkness after each shot is where the f
 - Holding longer shoots further, but not evenly: middle distance has to be quick.
 - Retro has no looking up or down. Arrows leave on a slight upward arc, so power does the aiming.
 
-**Both schemes are built** (`saturn/cave`, 31 Dec 2026; checked by pressing every button in Mednafen, not yet run on the real Saturn).
+**All three are built** (`saturn/cave`, 31 Dec 2026; checked by pressing every button in Mednafen, not yet run on the real Saturn).
 - The draw follows the animation's curve: half power in 0.4 s, full in 2.3 s. Arrows leave at 7 m/s for a tap, up to 30 m/s.
-- Looking stops at 65 degrees up or down. The roll takes two thirds of a second, carries you 0.9 m forward and ends level.
+- Looking stops at 65 degrees up or down. The roll takes 1.1 seconds, carries you 2 m forward and ends level.
 - Turning the camera freely costs about 0.6 ms a frame more than turning it left and right only.
 - Until the arms are ported, an orange block stands in for the hand and slides back as you draw.
+- Known: a black sliver can show at the screen's edge when you're pressed right up against rock (pieces that reach behind the eye are dropped).
 - `saturn/play.py` presses buttons and takes pictures, for testing.
 
 **Words.** *Nock*: the notch in the arrow's tail, and fitting it to the string. *Draw*: pull. *Anchor*: where the hand stops, at the cheek. *Loose*: let go. *Shaft, head, fletching*: the arrow's stick, point and feathers. *Grip, limbs, string*: the bow's handle, its two bending halves, its cord. *Brace*: at rest, strung. *Bracer*: the guard on the bow arm. *Quiver*: holds the arrows. *Cant*: tilting the bow sideways.
