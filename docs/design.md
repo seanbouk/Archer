@@ -6,6 +6,8 @@ A Saturn game set in a cave system, lit by exactly one light: a flaming arrow no
 - When you shoot it, you watch the light streak away until it hits something and goes out. Then you light another.
 - **The game (31 Dec 2026):** escape the cave, as horror.
   - One connected map, laid out like a 3D Metroid. No ladders: you can always walk out of anywhere, if by the long way round.
+  - Drops are one-way short cuts, and a way to hide good things in plain sight: seen from the ledge, reached the long way.
+  - A cave can pass under another: about 6 m from floor to floor (a test level with a 7 m crossing passes the walk test).
   - The plain arrow never runs out. Special arrows are limited.
   - Spiders, bats and the odd ghost. Now and then something bigger ends a "level": it stays put and spawns other things.
 
@@ -402,6 +404,33 @@ This leans towards horror: the moment of darkness after each shot is where the f
 - **The Saturn's sound chip (SCSP) has a DSP that runs reverb and echo programs.** Blend its parameters as you move between chunks: tight tunnels sound dry and close, big caverns ring.
 
 **Why it matters here.** In the dark, you'll hear the things before you see them. Sound is half the horror.
+
+---
+
+## 11. Arms, bow and controls (31 Dec 2026)
+
+**The rig** is `art/arms.blend`, made by `tools/arms/build_arms.py` and worked on by hand from there. One timeline, 30 frames a second, a marker for each part. Settle the animation there first, then port it.
+- Low poly, after Lara's hands: fingers as one piece, and a thumb. 216 quads for both arms, bow and arrow.
+- IK arms. The bow hand follows the bow, the string hand follows the string, and the limbs bend by how far it's drawn.
+- **When the cave goes black, so do the hands.** Their light may be faked, but it must die with the flame.
+- The flame is Christmas Carol's candle, noisier, and nothing else glows.
+- A new arrow is struck on a flint in the bow, like a match (a suggestion, not settled).
+
+**Controls.** Modern by default; the pause menu switches to retro. The pad is the second European one (the same as the first Japanese one).
+
+| | Modern | Retro |
+|---|---|---|
+| Look | D-pad, all four ways | D-pad left and right only |
+| Walk | Z forward, B back | D-pad up and down |
+| Strafe | Y left, C right (the user wrote X: to be confirmed) | L and R |
+| Draw, and release to shoot | R | C |
+| Roll: over and round to face behind | L | B |
+| Prompts | A and X | |
+
+- Holding longer shoots further, but not evenly: middle distance has to be quick.
+- Retro has no looking up or down. Arrows leave on a slight upward arc, so power does the aiming.
+
+**Words.** *Nock*: the notch in the arrow's tail, and fitting it to the string. *Draw*: pull. *Anchor*: where the hand stops, at the cheek. *Loose*: let go. *Shaft, head, fletching*: the arrow's stick, point and feathers. *Grip, limbs, string*: the bow's handle, its two bending halves, its cord. *Brace*: at rest, strung. *Bracer*: the guard on the bow arm. *Quiver*: holds the arrows. *Cant*: tilting the bow sideways.
 
 ---
 

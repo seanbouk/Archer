@@ -1,0 +1,418 @@
+"""Builds art/arms.blend from nothing: both arms, the bow and the arrow, rigged, with a first pass at every animation
+on one timeline, in a piece of the real cave with the arrow as the only light.
+
+    "C:/Program Files/Blender Foundation/Blender 5.2/blender.exe" -b -P tools/arms/build_arms.py [-- --force]
+
+Once the .blend has been worked on by hand it's the source, not this: it won't write over one without --force.
+The eye is at the middle of everything: x right, y forward, z up, metres. 30 frames a second.
+"""
+import math, os, random, sys
+import bpy
+from mathutils import Euler, Matrix, Quaternion, Vector
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+OUT = os.path.join(ROOT, "art", "arms.blend")
+if os.path.exists(OUT) and "--force" not in sys.argv: raise SystemExit("art/arms.blend exists: --force to write over it")
+V = Vector
+rad = math.radians
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+scene.render.fps = 30
+
+# ---------------------------------------------------------------- sizes
+SHOULDER, ELBOW, WRIST, KNUCKLE, FINGER, TIP = 0.0, 0.29, 0.55, 0.635, 0.675, 0.71     # along the straight arm, y
+AX, AZ = 0.19, -0.21            # where the arm lies in the rest pose
+BOW = V((0, 0.5, -0.21))        # the grip, in the rest pose
+BRACE, HALF, REST = 0.15, 0.50, 0.03        # string to grip at rest; half the string; the arrow's height over the hand
+NOCK = BOW + V((0, -BRACE, REST))
+ARROW = 0.70
+FULL = 0.29                     # how far the string is pulled at full draw
+GRIP_R = V((0.020, -0.112, -0.012))         # wrist from the nock, fingers hooked round the string
+GRIP_L = V((-0.030, -0.088, -0.012))        # and from the bow's grip
+
+
+def material(name, col, emit=0.0):
+    m = bpy.data.materials.new(name)
+    m.diffuse_color = (*col, 1)
+    m.use_nodes = True
+    b = m.node_tree.nodes["Principled BSDF"]
+    b.inputs["Base Color"].default_value = (*col, 1); b.inputs["Roughness"].default_value = 0.95
+    b.inputs["Specular IOR Level"].default_value = 0.0
+    if emit: b.inputs["Emission Color"].default_value = (*col, 1); b.inputs["Emission Strength"].default_value = emit
+    return m
+
+
+MATS = {k: material(k, *v) for k, v in dict(
+    skin=((0.62, 0.36, 0.22),), sleeve=((0.30, 0.27, 0.22),), leather=((0.17, 0.08, 0.04),), wood=((0.36, 0.19, 0.08),), string=((0.70, 0.62, 0.46),),
+    iron=((0.20, 0.20, 0.22),), rag=((0.10, 0.07, 0.05),), feather=((0.65, 0.60, 0.52),), flame=((1.0, 0.42, 0.08), 9.0), core=((1.0, 0.85, 0.45), 14.0)).items()}
+
+
+# ---------------------------------------------------------------- meshes: lofted rings, quads, a weight a ring
+class Mesh:
+    def __init__(self, name): self.name, self.v, self.f, self.m, self.w = name, [], [], [], []
+
+    def ring(self, c, u, v, n, w, turn=0.5):
+        """n points round c, on the ellipse with half-axes u and v; w: {bone: weight}"""
+        i = len(self.v)
+        for k in range(n):
+            a = 2 * math.pi * (k + turn) / n
+            self.v.append(V(c) + V(u) * math.cos(a) + V(v) * math.sin(a)); self.w.append(w)
+        return list(range(i, i + n))
+
+    def loft(self, rings, mat, caps=(False, False)):
+        mat = [mat] * (len(rings) - 1) if isinstance(mat, str) else mat
+        for a, b, m in zip(rings, rings[1:], mat):
+            for k in range(len(a)):
+                j = (k + 1) % len(a)
+                self.f.append((a[k], a[j], b[j], b[k])); self.m.append(m)
+        for on, r, m in ((caps[0], rings[0][::-1], mat[0]), (caps[1], rings[-1], mat[-1])):
+            if on:
+                for k in range(1, len(r) - 2, 2): self.f.append((r[0], r[k], r[k + 1], r[k + 2])); self.m.append(m)
+
+    def make(self, rig):
+        me = bpy.data.meshes.new(self.name)
+        me.from_pydata(self.v, [], self.f)
+        names = sorted(set(self.m))
+        for n in names: me.materials.append(MATS[n])
+        for p, m in zip(me.polygons, self.m): p.material_index = names.index(m); p.use_smooth = True
+        ob = bpy.data.objects.new(self.name, me); scene.collection.objects.link(ob)
+        for i, w in enumerate(self.w):
+            for b, x in w.items():
+                g = ob.vertex_groups.get(b) or ob.vertex_groups.new(name=b)
+                g.add([i], x, "REPLACE")
+        import bmesh
+        bm = bmesh.new(); bm.from_mesh(me); bmesh.ops.recalc_face_normals(bm, faces=bm.faces); bm.to_mesh(me); bm.free()
+        ob.parent = rig; ob.modifiers.new("rig", "ARMATURE").object = rig
+        print(f"{self.name}: {len(me.vertices)} vertices, {len(me.polygons)} quads")
+        return ob
+
+
+def arm_mesh(s):
+    """s = 1 the right arm, -1 the left. Palm inwards, thumb up."""
+    S = ".R" if s > 0 else ".L"
+    m = Mesh("arm" + S)
+    at = lambda y, x=0, z=0: V((s * (AX + x), y, AZ + z))
+    X, Z = V((s, 0, 0)), V((0, 0, 1))
+    b = lambda **k: {n + S: w for n, w in k.items()}
+    R = lambda y, rx, rz, w, n=6, x=0, z=0: m.ring(at(y, x, z), X * rx, Z * rz, n, w)
+    # sleeve, rolled at the forearm; then skin, or the bracer on the bow arm
+    m.loft([R(-0.05, .062, .066, b(upper_arm=1)), R(0.20, .055, .058, b(upper_arm=1)), R(ELBOW, .052, .056, b(upper_arm=.5, forearm=.5)), R(ELBOW + .07, .052, .053, b(forearm=1)), R(ELBOW + .085, .044, .045, b(forearm=1))], "sleeve")
+    low = [R(ELBOW + .075, .040, .043, b(forearm=1)), R(ELBOW + .16, .034, .036, b(forearm=1)), R(WRIST - .015, .023, .029, b(forearm=.7, hand=.3))]
+    m.loft(low, "leather" if s < 0 else "skin")
+    # the hand: wrist, heel, knuckles; two joints of fingers as one; the thumb
+    palm = [low[-1], R(WRIST + .03, .021, .040, b(hand=1)), R(KNUCKLE, .018, .043, b(hand=.6, fingers1=.4))]
+    f1, f2 = R(FINGER, .014, .040, b(fingers1=.5, fingers2=.5)), R(TIP, .010, .033, b(fingers2=1))
+    m.loft(palm + [f1, f2], "skin", (False, True))
+    t = lambda y, x, z, r, w: m.ring(at(y, x, z), X * r, V((0, -.45, .9)) * r, 4, w)
+    m.loft([t(WRIST + .022, -.006, .026, .019, b(hand=1)), t(WRIST + .050, -.012, .048, .014, b(thumb1=.6, thumb2=.4)), t(WRIST + .083, -.014, .058, .010, b(thumb2=1))], "skin", (False, True))
+    return m
+
+
+def bow_mesh():
+    m = Mesh("bow")
+    X = V((1, 0, 0))
+    def R(z, y, rx, ry, w): return m.ring(BOW + V((0, y, z)), X * rx, V((0, ry, 0)), 4, w)
+    # a short flatbow: the grip wrapped, a flint let into its side for striking arrows on
+    m.loft([R(-.065, 0, .017, .020, {"bow": 1}), R(.0, .004, .016, .020, {"bow": 1}), R(.065, 0, .017, .020, {"bow": 1})], "leather")
+    for s, n in ((1, "up"), (-1, "low")):
+        m.loft([R(s * .06, 0, .020, .013, {"bow": 1}), R(s * .17, -.004, .024, .010, {f"limb_{n}1": 1}), R(s * .32, -.045, .019, .008, {f"limb_{n}1": .5, f"limb_{n}2": .5}), R(s * (HALF + .015), -BRACE - .004, .009, .007, {f"limb_{n}2": 1})], "wood", (False, True))
+        c = lambda z, w: m.ring(BOW + V((0, -BRACE, z)), X * .0022, V((0, .0022, 0)), 4, w)
+        m.loft([c(s * HALF, {f"string_{n}": 1}), c(REST, {"draw": 1})], "string")
+    f = m.ring(BOW + V((.018, 0, .075)), V((.006, 0, 0)), V((0, .012, 0)), 4, {"bow": 1}); g = m.ring(BOW + V((.018, 0, .115)), V((.006, 0, 0)), V((0, .010, 0)), 4, {"bow": 1})
+    m.loft([f, g], "iron", (True, True))
+    return m
+
+
+def arrow_mesh():
+    m = Mesh("arrow")
+    w = {"arrow": 1}
+    R = lambda y, r: m.ring(NOCK + V((0, y, 0)), V((r, 0, 0)), V((0, 0, r)), 4, w)
+    m.loft([R(0, .0045), R(ARROW - .08, .0045)], "wood", (True, False))
+    m.loft([R(ARROW - .09, .008), R(ARROW - .065, .015), R(ARROW - .025, .014), R(ARROW - .01, .006)], "rag", (True, True))
+    m.loft([R(ARROW - .012, .006), R(ARROW + .025, .001)], "iron")
+    for a in (90, 210, 330):                                    # the fletching
+        d = V((math.cos(rad(a)), 0, math.sin(rad(a))))
+        i = len(m.v)
+        for y, r in ((.022, .004), (.100, .004), (.085, .014), (.030, .019)): m.v.append(NOCK + V((0, y, 0)) + d * r); m.w.append(w)
+        m.f.append((i, i + 1, i + 2, i + 3)); m.m.append("feather")
+    return m
+
+
+# ---------------------------------------------------------------- the rig
+arm = bpy.data.armatures.new("rig"); rig = bpy.data.objects.new("rig", arm); scene.collection.objects.link(rig)
+bpy.context.view_layer.objects.active = rig
+bpy.ops.object.mode_set(mode="EDIT")
+UP = V((0, 0, 1))
+
+
+def bone(name, head, tail, parent=None, up=UP, deform=True):
+    e = arm.edit_bones.new(name)
+    e.head, e.tail = head, tail
+    e.align_roll(up)
+    e.use_deform = deform
+    if parent: e.parent = arm.edit_bones[parent]
+    return e
+
+
+F = V((0, 1, 0))
+bone("root", (0, -.1, -.5), (0, .0, -.5), deform=False)
+bone("chest", (0, -.05, -.45), (0, .05, -.45), "root", deform=False)
+for s, S in ((1, ".R"), (-1, ".L")):
+    p = lambda y, x=0, z=0: V((s * (AX + x), y, AZ + z))
+    bone("upper_arm" + S, p(SHOULDER), p(ELBOW, z=-.012), "chest")
+    bone("forearm" + S, p(ELBOW, z=-.012), p(WRIST), "upper_arm" + S)
+    bone("hand" + S, p(WRIST), p(KNUCKLE), "forearm" + S)
+    bone("fingers1" + S, p(KNUCKLE), p(FINGER), "hand" + S)
+    bone("fingers2" + S, p(FINGER), p(TIP), "fingers1" + S)
+    bone("thumb1" + S, p(WRIST + .022, -.006, .026), p(WRIST + .050, -.012, .048), "hand" + S, V((s, 0, 0)))
+    bone("thumb2" + S, p(WRIST + .050, -.012, .048), p(WRIST + .083, -.014, .058), "thumb1" + S, V((s, 0, 0)))
+    e = V((.85, -.45, -.30)) if s > 0 else V((-.55, .10, -.75))      # the pulling elbow's high and behind; the bow arm's hangs
+    bone("elbow" + S, e, e + F * .06, "chest", deform=False)
+bone("bow", BOW, BOW + F * .12, "root")
+bone("draw", NOCK, NOCK + F * .05, "bow")
+for s, n in ((1, "up"), (-1, "low")):
+    a, b, c = BOW + V((0, 0, s * .06)), BOW + V((0, -.045, s * .32)), BOW + V((0, -BRACE, s * HALF))
+    bone(f"limb_{n}1", a, b, "bow", V((0, -1, 0))); bone(f"limb_{n}2", b, c, f"limb_{n}1", V((0, -1, 0)))
+    bone(f"string_{n}", c, NOCK, f"limb_{n}2", F)
+bone("hand_ik.L", BOW + GRIP_L, BOW + GRIP_L + F * .06, "bow", deform=False)
+bone("grip.R", NOCK + GRIP_R, NOCK + GRIP_R + F * .03, "draw", deform=False)
+bone("hand_ik.R", NOCK + GRIP_R, NOCK + GRIP_R + F * .06, "root", deform=False)
+bone("arrow_on_string", NOCK, NOCK + F * .04, "draw", deform=False)
+W = V((AX, WRIST, AZ))
+bone("arrow_in_hand", W - GRIP_R, W - GRIP_R + F * .04, "hand.R", deform=False)
+bone("arrow", NOCK, NOCK + F * .2, "root")
+bpy.ops.object.mode_set(mode="POSE")
+P = rig.pose.bones
+for b in P: b.rotation_mode = "XYZ"
+for S, pole in ((".L", rad(-90)), (".R", rad(-90))):
+    c = P["forearm" + S].constraints.new("IK"); c.target = rig; c.subtarget = "hand_ik" + S; c.chain_count = 2
+    c.pole_target = rig; c.pole_subtarget = "elbow" + S; c.pole_angle = pole
+    c = P["hand" + S].constraints.new("COPY_ROTATION"); c.target = rig; c.subtarget = "hand_ik" + S
+c = P["hand_ik.R"].constraints.new("COPY_TRANSFORMS"); c.name = "on string"; c.target = rig; c.subtarget = "grip.R"
+for n, t in (("on string", "arrow_on_string"), ("in hand", "arrow_in_hand")):
+    c = P["arrow"].constraints.new("COPY_TRANSFORMS"); c.name = n; c.target = rig; c.subtarget = t
+for n in ("up", "low"):
+    c = P[f"string_{n}"].constraints.new("STRETCH_TO"); c.target = rig; c.subtarget = "draw"; c.volume = "NO_VOLUME"; c.rest_length = (V((0, 0, HALF - REST)).length if n == "up" else HALF + REST)
+
+
+# the limbs bend just enough to keep the string its own length: found here, then a driver
+def tip(t):
+    """the limb's end when each half has turned by t"""
+    a, b, c = V((0, .06)), V((-.045, .32)), V((-BRACE, HALF))
+    r = Matrix.Rotation(t, 2)
+    return a + r @ (b - a) + r @ r @ (c - b)
+
+
+def bend(d):
+    lo, hi = 0.0, 1.2
+    for _ in range(40):
+        t = (lo + hi) / 2
+        if (tip(t) - V((-BRACE - d, 0))).length > HALF: lo = t
+        else: hi = t
+    return lo
+
+
+ds = [FULL * i / 8 for i in range(1, 9)]; ts = [bend(d) for d in ds]
+s11, s12, s22 = sum(d * d for d in ds), sum(d ** 3 for d in ds), sum(d ** 4 for d in ds)
+b1, b2 = sum(d * t for d, t in zip(ds, ts)), sum(d * d * t for d, t in zip(ds, ts))
+k1, k2 = (b1 * s22 - b2 * s12) / (s11 * s22 - s12 ** 2), (b2 * s11 - b1 * s12) / (s11 * s22 - s12 ** 2)
+bpy.context.view_layer.update()
+for n in ("up", "low"):
+    for i in (1, 2):
+        b = P[f"limb_{n}{i}"]
+        # which way round the bone's own x is decides the sign
+        sgn = 1 if (b.bone.matrix_local.to_3x3() @ V((1, 0, 0))).x * (1 if n == "up" else -1) > 0 else -1
+        d = b.driver_add("rotation_euler", 0).driver
+        v = d.variables.new(); v.name = "y"; v.type = "SINGLE_PROP"; v.targets[0].id = rig; v.targets[0].data_path = 'pose.bones["draw"].location[1]'
+        d.expression = f"{sgn}*({k1:.4f}*-y+{k2:.4f}*y*y)"
+
+obs = [arm_mesh(1).make(rig), arm_mesh(-1).make(rig), bow_mesh().make(rig), arrow_mesh().make(rig)]
+
+# ---------------------------------------------------------------- the eye, the cave, the light
+eye = bpy.data.objects.new("eye", None); scene.collection.objects.link(eye); eye.empty_display_size = .05
+eye.rotation_mode = "QUATERNION"
+rig.parent = eye
+cam = bpy.data.cameras.new("eye camera"); cam.angle = rad(70); cam.clip_start = .02; cam.clip_end = 60
+co = bpy.data.objects.new("eye camera", cam); scene.collection.objects.link(co); co.parent = eye; co.rotation_euler = (rad(90), 0, 0)
+scene.camera = co
+scene.render.resolution_x, scene.render.resolution_y = 640, 480
+
+import json
+cv = json.load(open(os.path.join(ROOT, "build", "arms-cave.json")))
+me = bpy.data.meshes.new("cave"); me.from_pydata([V(p) for p in cv["v"]], [], cv["q"]); rock = material("rock", (0.36, 0.25, 0.16))
+nt = rock.node_tree; tx = nt.nodes.new("ShaderNodeTexNoise"); tx.inputs["Scale"].default_value = 3.5; tx.inputs["Detail"].default_value = 6
+cr = nt.nodes.new("ShaderNodeValToRGB"); cr.color_ramp.elements[0].color = (.10, .065, .04, 1); cr.color_ramp.elements[0].position = .35; cr.color_ramp.elements[1].color = (.50, .34, .20, 1); cr.color_ramp.elements[1].position = .68
+co_ = nt.nodes.new("ShaderNodeTexCoord"); nt.links.new(co_.outputs["Object"], tx.inputs["Vector"]); nt.links.new(tx.outputs["Fac"] if "Fac" in tx.outputs else tx.outputs[0], cr.inputs[0]); nt.links.new(cr.outputs[0], nt.nodes["Principled BSDF"].inputs["Base Color"])
+me.materials.append(rock); cave = bpy.data.objects.new("cave", me); scene.collection.objects.link(cave); cave.hide_select = True
+world = bpy.data.worlds.new("dark"); scene.world = world; world.use_nodes = True; world.node_tree.nodes["Background"].inputs[0].default_value = (0, 0, 0, 1)
+
+flame = bpy.data.objects.new("flame", None); scene.collection.objects.link(flame); flame.empty_display_size = .03
+flame.parent = rig; flame.parent_type = "BONE"; flame.parent_bone = "arrow"; flame.location = (0, ARROW - .045 - .2, 0)
+c = flame.constraints.new("LIMIT_ROTATION"); c.use_limit_x = c.use_limit_y = c.use_limit_z = True; c.owner_space = "WORLD"      # flames point up, whatever the arrow does
+for n, r, h, mt in (("flame outer", .022, .105, "flame"), ("flame core", .012, .055, "core")):
+    m = bpy.data.meshes.new(n)
+    ring = lambda z, q: [(q * math.cos(a * math.pi / 2), q * math.sin(a * math.pi / 2), z) for a in range(4)]
+    m.from_pydata([(0, 0, -.018)] + ring(.012, r) + ring(h * .5, r * .62) + [(0, 0, h)], [], [(0, 2, 1), (0, 3, 2), (0, 4, 3), (0, 1, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 4, 8, 7), (4, 1, 5, 8), (5, 6, 9), (6, 7, 9), (7, 8, 9), (8, 5, 9)])
+    m.materials.append(MATS[mt]); o = bpy.data.objects.new(n, m); scene.collection.objects.link(o); o.parent = flame; o.visible_shadow = False
+li = bpy.data.lights.new("flame light", "POINT"); li.color = (1.0, .60, .28); li.shadow_soft_size = .03
+lo = bpy.data.objects.new("flame light", li); scene.collection.objects.link(lo); lo.parent = flame; lo.location = (0, 0, .05)
+
+# the bounce off the walls round you, faked, on the arms alone: it dies as the flame does, and as it flies away
+fi = bpy.data.lights.new("bounce (fake)", "POINT"); fi.color = (1.0, .66, .38); fi.shadow_soft_size = .3; fi.use_shadow = False
+fo = bpy.data.objects.new("bounce (fake)", fi); scene.collection.objects.link(fo); fo.parent = eye; fo.location = (.25, -.25, .55)
+col = bpy.data.collections.new("lit by the bounce"); scene.collection.children.link(col)
+for o in obs: col.objects.link(o)
+fo.light_linking.receiver_collection = col
+
+# ---------------------------------------------------------------- the animation, one timeline
+def key(name, f, loc=None, rot=None):
+    b = P[name]
+    if loc is not None: b.location = loc; b.keyframe_insert("location", frame=f)
+    if rot is not None: b.rotation_euler = [rad(a) for a in rot]; b.keyframe_insert("rotation_euler", frame=f)
+
+
+def bow_at(f, at, pitch, cant, yaw, pull=None):
+    """the bow's grip, in front of the eye; cant leans its top to the right"""
+    q = (Matrix.Rotation(rad(yaw), 3, "Z") @ Matrix.Rotation(rad(pitch), 3, "X") @ Matrix.Rotation(rad(cant), 3, "Y")).to_euler("XYZ")
+    b = P["bow"]; b.location = V(at) - BOW; b.rotation_euler = q
+    b.keyframe_insert("location", frame=f); b.keyframe_insert("rotation_euler", frame=f)
+    if pull is not None: key("draw", f, (0, -pull, 0))
+
+
+def right_at(f, at, pitch, cant, yaw):
+    q = (Matrix.Rotation(rad(yaw), 3, "Z") @ Matrix.Rotation(rad(pitch), 3, "X") @ Matrix.Rotation(rad(cant), 3, "Y")).to_euler("XYZ")
+    b = P["hand_ik.R"]; b.location = V(at) - (NOCK + GRIP_R); b.rotation_euler = q
+    b.keyframe_insert("location", frame=f); b.keyframe_insert("rotation_euler", frame=f)
+
+
+def hold(bone_name, con, f, v):
+    c = P[bone_name].constraints[con]; c.influence = v; c.keyframe_insert("influence", frame=f)
+
+
+def fingers(S, f, a, b, t1=0, t2=0):
+    s = 1 if S == ".R" else -1
+    key("fingers1" + S, f, rot=(0, 0, s * a)); key("fingers2" + S, f, rot=(0, 0, s * b))
+    key("thumb1" + S, f, rot=(t1, 0, 0)); key("thumb2" + S, f, rot=(t2, 0, 0))
+
+
+def chest(f, yaw, lean=0): key("chest", f, rot=(lean, 0, yaw))
+
+
+IDLE = dict(at=(-.135, .58, -.185), pitch=7, cant=50, yaw=5)
+AIM = dict(at=(-.01, .67, -.095), pitch=1, cant=16, yaw=3)
+mark = lambda n, f: scene.timeline_markers.new(n, frame=f)
+
+# idle: breathing
+mark("idle", 1)
+for f, d in ((1, 0), (20, .005), (40, 0)): bow_at(f, V(IDLE["at"]) + V((0, 0, d)), IDLE["pitch"] - d * 200, IDLE["cant"], IDLE["yaw"], .015)
+chest(1, -18); chest(40, -18)
+fingers(".L", 1, 72, 78, -10, 0); fingers(".R", 1, 58, 82, -8, 0); fingers(".R", 40, 58, 82, -8, 0)
+hold("hand_ik.R", "on string", 1, 1); hold("arrow", "on string", 1, 1); hold("arrow", "in hand", 1, 0)
+# draw: the bow comes up and square as the string comes back; most of the pull is early, the last of it slow
+mark("draw", 40)
+bow_at(47, (-.06, .62, -.135), 5, 32, 4, .11)
+bow_at(54, V(AIM["at"]) + V((0, .01, .008)), 2, 17, 3, .23)
+bow_at(64, AIM["at"], AIM["pitch"], AIM["cant"], AIM["yaw"], FULL)
+chest(54, -52, 0); chest(64, -58, 0)
+# hold: a tremble that grows
+mark("hold", 64)
+rnd = random.Random(4)
+for f in range(67, 110, 3):
+    k = .0006 + .0022 * (f - 64) / 46
+    bow_at(f, V(AIM["at"]) + V((rnd.uniform(-k, k), 0, rnd.uniform(-k, k))), AIM["pitch"] + rnd.uniform(-k, k) * 120, AIM["cant"] + rnd.uniform(-k, k) * 200, AIM["yaw"] + rnd.uniform(-k, k) * 120, FULL + rnd.uniform(-k, k))
+bow_at(110, AIM["at"], AIM["pitch"], AIM["cant"], AIM["yaw"], FULL); chest(110, -58)
+# loose: the fingers open, the string's home in a frame, the bow jumps forward and tips, the hand flies back past the ear
+mark("loose", 110)
+fingers(".R", 109, 58, 82, -8, 0); fingers(".R", 111, 18, 22, 6, 4)
+key("draw", 111, (0, .025, 0)); key("draw", 112, (0, -.018, 0)); key("draw", 113, (0, .010, 0)); key("draw", 115, (0, -.004, 0)); key("draw", 118, (0, 0, 0))
+bow_at(112, V(AIM["at"]) + V((.004, .035, -.004)), -2, 13, 1.5); bow_at(118, V(AIM["at"]) + V((-.01, .045, -.03)), -15, 20, 0); bow_at(132, (-.10, .57, -.18), -4, 38, 2)
+hold("hand_ik.R", "on string", 110, 1); hold("hand_ik.R", "on string", 111, 0)
+aimR = V(AIM["at"]) + V((.02, -BRACE - FULL - .112, .02))
+right_at(110, aimR, 1.5, 14, 2.5); right_at(113, aimR + V((.055, -.075, .015)), 8, 22, -14); right_at(122, aimR + V((.13, -.08, -.05)), 20, 25, -20)
+fingers(".R", 120, 30, 34, 4, 2)
+# the arrow leaves on its own: 26 m/s, until it meets the wall
+HIT = cv["hit"]
+hold("arrow", "on string", 110, 1); hold("arrow", "on string", 111, 0)
+b = P["arrow"]; a0 = V(AIM["at"]) + V((0, -BRACE - FULL, REST))
+flight = max(4, round(HIT / (26 / 30)))
+for i in range(flight + 1):
+    f = 111 + i
+    b.location = a0 + V((-.0, i * 26 / 30 * 1.0 + .3, -.0008 * i * i)) - NOCK; b.rotation_euler = (rad(1.5 - .15 * i), 0, rad(1.0))
+    b.keyframe_insert("location", frame=f); b.keyframe_insert("rotation_euler", frame=f)
+HITF = 111 + flight
+# dark. A new arrow from over the shoulder; its head's struck down the flint on the bow; it's nocked as it catches
+D = HITF + 14
+mark("dark", HITF + 5); mark("new arrow", D)
+right_at(D, V((.20, .10, -.30)), 25, 20, 0); right_at(D + 9, V((.21, -.12, .02)), -115, 0, 0); fingers(".R", D + 7, 20, 25, 4, 2); fingers(".R", D + 10, 62, 82, -8, 0)
+hold("arrow", "in hand", D + 8, 0); hold("arrow", "in hand", D + 9, 1)
+right_at(D + 14, V((.23, .02, .26)), -85, 10, 0)
+STRIKE = D + 23
+bow_at(D + 6, (-.10, .50, -.21), 6, 42, 3); bow_at(STRIKE - 3, (-.10, .47, -.19), 8, 40, 3); bow_at(STRIKE + 2, (-.105, .49, -.20), 6, 42, 3)
+# the head just past the flint, then sharply forward along it
+flint = V((-.045, .47, -.105))
+def head_at(f, h, pitch, yaw, cant=25):
+    """put the arrow's head at h, pointing (pitch, yaw), by moving the hand that holds it"""
+    q = Matrix.Rotation(rad(yaw), 3, "Z") @ Matrix.Rotation(rad(pitch), 3, "X") @ Matrix.Rotation(rad(cant), 3, "Y")
+    right_at(f, V(h) - q @ (V((0, ARROW, 0)) - GRIP_R), pitch, cant, yaw)
+head_at(STRIKE - 4, flint + V((.02, -.05, .05)), 24, 22); head_at(STRIKE - 1, flint + V((.0, -.02, .0)), 20, 20); head_at(STRIKE + 2, flint + V((-.02, .16, -.02)), 14, 12)
+mark("strike", STRIKE)
+NOCKED = STRIKE + 13
+right_at(NOCKED - 3, V((-.03, .20, -.24)), 11, 48, 4)
+hold("hand_ik.R", "on string", NOCKED - 3, 0); hold("hand_ik.R", "on string", NOCKED, 1)
+hold("arrow", "in hand", NOCKED, 1); hold("arrow", "in hand", NOCKED + 1, 0); hold("arrow", "on string", NOCKED, 0); hold("arrow", "on string", NOCKED + 1, 1)
+bow_at(NOCKED, IDLE["at"], IDLE["pitch"], IDLE["cant"], IDLE["yaw"], 0); key("draw", NOCKED + 5, (0, -.015, 0))
+chest(HITF + 6, -30); chest(D + 9, -12); chest(NOCKED, -18)
+mark("nocked", NOCKED)
+# roll: down and over the shoulder, coming up facing the way you came. The bow's hugged in.
+ROLL = NOCKED + 22; N = 20
+mark("roll", ROLL)
+bow_at(ROLL, IDLE["at"], IDLE["pitch"], IDLE["cant"], IDLE["yaw"], .015)
+bow_at(ROLL + 5, (.02, .40, -.17), 8, 78, 62, .015); bow_at(ROLL + 14, (.02, .40, -.17), 8, 78, 62, .015); bow_at(ROLL + N + 2, V(IDLE["at"]) + V((0, .02, -.02)), IDLE["pitch"] - 4, IDLE["cant"], IDLE["yaw"], .015)
+bow_at(ROLL + N + 9, IDLE["at"], IDLE["pitch"], IDLE["cant"], IDLE["yaw"], .015)
+sm = lambda x: max(0, min(1, x)) ** 2 * (3 - 2 * max(0, min(1, x)))
+for f in (1, ROLL): eye.location = (0, 0, 0); eye.rotation_quaternion = (1, 0, 0, 0); eye.keyframe_insert("location", frame=f); eye.keyframe_insert("rotation_quaternion", frame=f)
+last = Quaternion((1, 0, 0, 0))
+for i in range(1, N + 1):
+    t = i / N
+    q = Quaternion((1, 0, 0), -math.pi * sm(t)) @ Quaternion((0, 1, 0), math.pi * sm((t - .25) / .75))
+    if q.dot(last) < 0: q.negate()
+    last = q
+    eye.location = (0, .9 * sm(t), -.50 * math.sin(math.pi * min(1, t * 1.02)) ** 1.0 if t < .98 else 0); eye.rotation_quaternion = q
+    eye.keyframe_insert("location", frame=ROLL + i); eye.keyframe_insert("rotation_quaternion", frame=ROLL + i)
+END = ROLL + N + 25
+mark("end", END)
+
+# the flame: noisier than a candle, streaming back in flight, out when the arrow lands
+rnd = random.Random(9); a = b_ = 0
+for f in range(1, END + 1):
+    a = .55 * a + rnd.gauss(0, .11); b_ = .85 * b_ + rnd.gauss(0, .05)
+    k = 1 + a + b_ - (.35 if rnd.random() < .035 else 0)
+    if HITF <= f < STRIKE: k = max(0, .5 - .25 * (f - HITF)) if f < HITF + 3 else 0
+    elif STRIKE <= f < STRIKE + 9: k *= (1.5, .25, .15, .3, .45, .6, .75, .9, 1.0)[f - STRIKE]
+    li.energy = 30 * max(0, k); li.keyframe_insert("energy", frame=f)
+    gone = max(0, f - 111) * 26 / 30 if f < HITF else 0
+    fi.energy = 5 * max(0, k) / (1 + (gone / 2.0) ** 2); fi.keyframe_insert("energy", frame=f)
+    s = 0.001 if k <= 0 else max(.25, .7 + .3 * k)
+    flame.scale = (s * (1 + rnd.uniform(-.12, .12)), s, s * (1 + rnd.uniform(-.15, .3))) if k > 0 else (s, s, s); flame.keyframe_insert("scale", frame=f)
+
+scene.frame_start, scene.frame_end = 1, END
+scene.render.engine = "BLENDER_EEVEE" if "BLENDER_EEVEE" in [e.identifier for e in type(scene.render).bl_rna.properties["engine"].enum_items] else "BLENDER_EEVEE_NEXT"
+scene.view_settings.view_transform = "Standard"
+scene.render.use_stamp = True
+for k in ("date", "time", "render_time", "camera", "scene", "filename", "lens", "hostname", "memory", "sequencer_strip"):
+    if hasattr(scene.render, "use_stamp_" + k): setattr(scene.render, "use_stamp_" + k, False)
+scene.render.use_stamp_frame = scene.render.use_stamp_marker = True; scene.render.stamp_font_size = 16
+# only what you'd pose is on show; the rest is in a hidden group
+ctl, rest = arm.collections.new("controls"), arm.collections.new("the rest")
+for b in arm.bones: (ctl if b.name in ("bow", "draw", "hand_ik.R", "arrow", "chest", "elbow.L", "elbow.R") or b.name[:7] in ("fingers", "thumb1.", "thumb2.") else rest).assign(b)
+rest.is_visible = False
+rig.show_in_front = True; arm.display_type = "STICK"
+bpy.ops.object.mode_set(mode="OBJECT")
+scene.frame_set(1)
+for sc in bpy.data.screens:                                     # opens looking through your eyes, lit as it will be
+    for ar in sc.areas:
+        if ar.type == "VIEW_3D": ar.spaces[0].region_3d.view_perspective = "CAMERA"; ar.spaces[0].shading.type = "RENDERED"
+os.makedirs(os.path.dirname(OUT), exist_ok=True)
+bpy.ops.wm.save_as_mainfile(filepath=OUT, compress=True)
+print("frames", END, {m.name: m.frame for m in scene.timeline_markers})
