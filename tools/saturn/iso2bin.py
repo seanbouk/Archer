@@ -2,10 +2,15 @@
 bin/cue: each sector gets its sync, header (its address, mode 1), the data, EDC and the ECC (P and Q
 parity, as a pressed disc has them).
 
-    python tools/saturn/iso2bin.py build/saturn/level.iso      -> build/saturn/sat/level.bin, level.cue
+    python tools/saturn/iso2bin.py build/saturn/level.iso      -> build/saturn/sat/level-1231-1405.bin, .cue
+
+The name carries the date and time (MMDD-HHMM), so a new build never has the name of one already on the
+Saturn, which could load the old one from a cache. The previous build of the same disc is removed from sat/.
 """
 import os
+import re
 import sys
+import time
 
 # the EDC (CRC-32 of CD-ROM, poly 0xD8018001 reflected) and the ECC's GF(2^8) tables
 EDC = []
@@ -69,6 +74,10 @@ def main():
     os.makedirs(out, exist_ok=True)
     raw = open(iso, "rb").read()
     assert len(raw) % 2048 == 0
+    old = [f for f in os.listdir(out) if re.fullmatch(re.escape(name) + r"(-\d{4}-\d{4})?\.(bin|cue)", f)]
+    for f in old:
+        os.remove(os.path.join(out, f))
+    name += time.strftime("-%m%d-%H%M")
     with open(os.path.join(out, name + ".bin"), "wb") as f:
         for i in range(len(raw) // 2048):
             f.write(sector(i, raw[i * 2048:(i + 1) * 2048]))
