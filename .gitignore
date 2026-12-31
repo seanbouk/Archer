@@ -19,4 +19,4 @@ saturn/*/cd/*.DAT
 assets/pbr/raw/
 
 # Written by saturn/build.sh: runs the last disc built
-/TEST.bat
+/TEST*.bat

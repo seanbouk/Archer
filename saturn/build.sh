@@ -25,6 +25,6 @@ python3 "$REPO/tools/saturn/iso2bin.py" "$REPO/build/saturn/$PROGRAM.iso"
 # Double-click launcher for Windows (Mednafen location can be overridden with MEDNAFEN_EXE)
 MEDNAFEN_EXE="${MEDNAFEN_EXE:-C:\\Users\\Sean\\tools\\mednafen\\mednafen.exe}"
 printf '@echo off\r\nstart "" "%s" "%%~dp0%s.cue"\r\n' "$MEDNAFEN_EXE" "$PROGRAM" > "$REPO/build/saturn/$PROGRAM.bat"
-# ... and TEST.bat in the repo root, which always runs whatever was built last
-printf '@echo off\r\nstart "" "%s" "%%~dp0build\\saturn\\%s.cue"\r\n' "$MEDNAFEN_EXE" "$PROGRAM" > "$REPO/TEST.bat"
+# ... and in the repo root: TEST-<program>.bat for each disc, and TEST.bat, which always runs whatever was built last
+printf '@echo off\r\nstart "" "%s" "%%~dp0build\\saturn\\%s.cue"\r\n' "$MEDNAFEN_EXE" "$PROGRAM" | tee "$REPO/TEST-$PROGRAM.bat" > "$REPO/TEST.bat"
 echo "built: build/saturn/$PROGRAM.cue (double-click TEST.bat to run); for the Satiator: build/saturn/sat/$PROGRAM.bin + .cue"
