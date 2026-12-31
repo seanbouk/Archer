@@ -12,7 +12,7 @@
  * tests: more or fewer pieces, whatever is truly black painted blue, and a survey (every 3 m of the cave, four ways, at
  * all four details).
  * Test builds: BLUE, AT=<stop on the tour>, HOLD_YAW=<4096ths>, HOLD_PITCH=<4096ths>, RETRO, HOLD_LIGHT=<metres ahead>, BRIGHT=<of 256>, DETAIL=0..3,
- * RELIGHT_AT=<Q10 metres>, AUTO_WALK (goes round the tour by itself), AUTO_SHOOT, AUTO_ROLL, AUTO_DRAW, PAUSED, NO_HUD, NO_HANDS, SURVEY, ONE_CPU, NO_CULL (draws every cell in the
+ * RELIGHT_AT=<Q10 metres>, AUTO_WALK (goes round the tour by itself), AUTO_SHOOT, AUTO_ROLL, AUTO_DRAW, PAUSED, NO_HUD, NO_HANDS, SURVEY, ONE_CPU, EVEN (doesn't rebalance the CPUs), NO_CULL (draws every cell in the
  * list: the picture has to be the same), FLOOR_BIAS=<eighths of a metre>, HIGH=<blocks of high work RAM>.
  */
 #include <yaul.h>
@@ -22,6 +22,7 @@
 #include "cave_data.h"
 #include "disc.h"
 #include "motion.h"
+#include "arms_data.h"
 
 #define CX 160
 #define CY 112
@@ -42,6 +43,7 @@
 #endif
 #define WIPE_Y 160              /* the VDP1 clears itself in vertical blank only, and runs out of time at line 198 (180 by the book) */
 #define NO_CMD 0xFFFF
+#define ARMS_END 96              /* the arms, the arrow and the flame come first, before either CPU's rock */
 #define BLOCK 16                /* the CPUs take turns at blocks of commands, so neither waits for the other */
 
 #ifndef DETAIL
@@ -102,6 +104,9 @@ static chunk_t _chunk[CV_BLOCKS];
 static uint8_t _where[CV_CHUNKS];       /* which block a chunk's in; 255 for none */
 static seen_t _seen[CV_MAX_CELLS];
 static uint32_t _nseen;
+static uint16_t _cost[CV_MAX_CELLS];
+static uint32_t _share = 512;           /* the slave's part of the drawing, Q10: moved so that both finish together */
+static volatile uint16_t _t_slave __uncached;                   /* how long it took */
 
 
 
@@ -119,13 +124,13 @@ typedef struct {
 } __aligned(16) half_t;
 static half_t _half[2];
 static uint32_t _ncmd, _stamp;
-static uint16_t _w_ctrl, _w_pmod, _w_poly, _w_flat, _tex0, _lut0, _grd0;
+static uint16_t _w_ctrl, _w_pmod, _w_poly, _w_flat, _w_shade, _tex0, _lut0, _grd0;
 static uint32_t _gt[MAX_CMDS][2];       /* a gouraud table a command */
 
 static vec_t _cam, _light, _light_cam, _vel;
 static int32_t _view[3][3];     /* the camera's right, up and forward, Q28 */
 static uint32_t _bright;        /* the flame, Q8 */
-static int32_t _pull;           /* how far the bow's drawn, Q8 */
+static int32_t _speed = 1;      /* and how fast it was shot */
 static uint32_t _detail = DETAIL;
 
 static volatile uint32_t _vblanks;
@@ -328,7 +333,7 @@ static uint32_t
 _choose(void)
 {
     const chunk_t * const here = &_chunk[_world.here];
-    uint32_t n = 0, missing = 0, load[2] = { 0, 0 };
+    uint32_t n = 0, missing = 0, total = 0;
     for (uint32_t i = here->spot[_world.spot], end = here->spot[_world.spot + 1]; i < end; i++) {
         const uint32_t w = here->vis[i], b = _where[w >> 5];
         if (b == 255) {                 /* not here yet: it only matters if it's near enough to be lit */
@@ -360,9 +365,13 @@ _choose(void)
         if (near < _split_z[_detail][0]) cost = 8;
         else if (near < _split_z[_detail][1]) cost = 5;
 #endif
-        _seen[n++] = (seen_t){ (uint8_t)b, (uint8_t)(w & 31), (uint8_t)dark, (uint8_t)(load[1] < load[0]), fresh };
-        load[load[1] < load[0]] += cost * c->qn;
+        _seen[n++] = (seen_t){ (uint8_t)b, (uint8_t)(w & 31), (uint8_t)dark, 0, fresh };
+        _cost[n - 1] = (uint16_t)(cost * c->qn);
+        total += cost * c->qn;
     }
+    /* the first of them to the slave, the rest to the master: neighbours stay together, so little light's worked out twice */
+    const uint32_t its = total * _share >> 10;
+    for (uint32_t i = 0, sum = 0; i < n && sum + _cost[i] / 2 < its; i++) { _seen[i].cpu = 1; sum += _cost[i]; }
     _nseen = n;
     return missing;
 }
@@ -493,7 +502,7 @@ _build(uint32_t odd)
 {
     half_t * const h = &_half[odd];
     for (uint32_t b = 0; b < NBUCKETS; b++) h->head[b] = NO_CMD;
-    h->next = (1 + odd) * BLOCK;
+    h->next = ARMS_END + odd * BLOCK;
     h->quads = h->dark = 0;
     const int32_t z4 = _split_z[_detail][0], z2 = _split_z[_detail][1];
 
@@ -630,19 +639,141 @@ static void
 _slave_entry(void)
 {
     vec_t light = { 0, 0, 0 };
+    cpu_frt_init(CPU_FRT_CLOCK_DIV_128);
     _slave_up = 1;
     while (true) {
         const uint32_t job = _go;
         if (job != _gone) {
             FRESH();                    /* what the master wrote since */
+            const uint16_t t = cpu_frt_count_get();
             light = _light;
             _slave_chunks();
 #ifndef ONE_CPU
             _build(1);
 #endif
+            _t_slave = (uint16_t)(cpu_frt_count_get() - t);
             SETTLE();
             _gone = job;
         } else _bounce_slice(&light);
+    }
+}
+
+/* ------------------------------------------------------------------ the arms */
+
+/* Everything about a pose was worked out beforehand (tools/arms/export_arms.py): where its corners are on the screen,
+ * how they're lit, what to draw and in what order. So this only slides from one pose to the next. */
+static struct { uint32_t a, b; int32_t part, rest; bool held; } _arm;    /* between poses a and b (Q8); that far from resting (Q8); arrow in hand */
+static uint32_t _narms = FIRST;
+
+static void
+_arm_set(uint32_t clip, uint32_t n, int32_t t)
+{
+    const ar_pose_t * const p = &ar_pose[clip];
+    uint32_t i = 0;
+    while (i + 1 < n && p[i + 1].t <= t) i++;
+    _arm.a = _arm.b = clip + i;
+    _arm.part = 0;
+    if (i + 1 < n && t > p[i].t) { _arm.b++; _arm.part = (t - p[i].t) * 256 / (p[i + 1].t - p[i].t); }
+    _arm.rest = 256;
+}
+
+/* a brightness as the eye takes it: x^(1/2.2), Q8 */
+static uint32_t
+_as_seen(uint32_t x)
+{
+    static const uint16_t g[26] = { 0, 73, 99, 120, 136, 151, 164, 176, 187, 197, 207, 216, 225, 233, 241, 249, 256, 263, 270, 277, 283, 290, 296, 302, 308, 314 };
+    if (x > 399) x = 399;
+    return g[x >> 4] + ((g[(x >> 4) + 1] - g[x >> 4]) * (x & 15) >> 4);
+}
+
+static inline __always_inline uint32_t
+_overlay(uint16_t pmod, const int16_t *xy, uint32_t t0, uint32_t t1)
+{
+    const uint32_t i = _narms++;
+    vdp1_cmdt_t * const m = &_cmdts[i];
+    m->cmd_ctrl = _w_poly;
+    m->cmd_link = (uint16_t)(_narms << 2);
+    m->cmd_pmod = pmod;
+    m->cmd_colr = RGB1555(1, 16, 16, 16).raw;           /* gouraud's 16 is neutral: the tables are the colours */
+    for (uint32_t k = 0; k < 8; k++) (&m->cmd_xa)[k] = xy[k];
+    m->cmd_grda = (uint16_t)(_grd0 + i);
+    _gt[i][0] = t0; _gt[i][1] = t1;
+    return i;
+}
+
+static void
+_arms(void)
+{
+    #define C(r, g, b) (0x8000U | (b) << 10 | (g) << 5 | (r))
+    _narms = FIRST;
+    if (_bright > 0 && _light_cam.z >= NEAR_Z) {
+        vert_t f = { .x = _light_cam.x, .y = _light_cam.y, .z = _light_cam.z };
+        _vert_finish(&f);
+        if (!_arm.held) {                                       /* the arrow behind it, in flight */
+            const int32_t bx = _vel.x * 686 / _speed, by = _vel.y * 686 / _speed, bz = _vel.z * 686 / _speed;
+            vert_t e = { .x = f.x - _seen_as(0, bx, by, bz), .y = f.y - _seen_as(1, bx, by, bz), .z = f.z - _seen_as(2, bx, by, bz) };
+            if (e.z < NEAR_Z) {
+                const int32_t k = ((f.z - NEAR_Z) << 8) / (f.z - e.z);
+                e.x = f.x + ((e.x - f.x) * k >> 8); e.y = f.y + ((e.y - f.y) * k >> 8); e.z = NEAR_Z;
+            }
+            _vert_finish(&e);
+            const int32_t w = 1200 / e.z;                       /* half its width */
+            const int16_t v[8] = { f.sx, f.sy, f.sx, f.sy, (int16_t)(e.sx + w), e.sy, (int16_t)(e.sx - w), e.sy };
+            _overlay(_w_shade, v, C(26, 14, 5) << 16 | C(26, 14, 5), C(9, 4, 1) << 16 | C(9, 4, 1));
+        }
+        int32_t far = f.z;
+        if (_arm.held) {                                        /* the light's drawn in when you're up against rock: the flame isn't */
+            const int32_t z = ar_pose[_arm.a].flame[2];
+            far = z + ((ar_pose[_arm.b].flame[2] - z) * _arm.part >> 8);
+            if (far < NEAR_Z) far = NEAR_Z;
+        }
+        int32_t s = (12 * 1024) / far;
+        s = s * (int32_t)(_bright + 128) / 384;
+        if (s < 2) s = 2;
+        if (s > 24) s = 24;
+        for (uint32_t k = 0; k < 2; k++, s = (s + 1) / 2) {
+            const int16_t v[8] = { f.sx, (int16_t)(f.sy - 2 * s), (int16_t)(f.sx + s), f.sy, f.sx, (int16_t)(f.sy + s), (int16_t)(f.sx - s), f.sy };
+            if (k == 0) _overlay(_w_shade, v, C(20, 5, 0) << 16 | C(31, 14, 2), C(31, 18, 4) << 16 | C(31, 14, 2));
+            else _overlay(_w_shade, v, C(31, 20, 6) << 16 | C(31, 28, 14), C(31, 31, 26) << 16 | C(31, 28, 14));
+        }
+    }
+
+    /* how bright: with the flame, and once it's shot, with how far off it is. They go as black as the cave does. */
+    uint32_t bright = _as_seen(_bright);
+    if (!_arm.held) {
+        const int32_t x = _light_cam.x >> 4, y = _light_cam.y >> 4, z = _light_cam.z >> 4;
+        uint32_t d2 = (uint32_t)(x * x + y * y + z * z), d = 0;                 /* 64ths of a metre, to quarters */
+        while (d < 96 && (d + 1) * (d + 1) * 256 <= d2) d++;
+        bright = bright * ar_far[d] >> 8;
+        uint32_t glow = 0;                                      /* and what's still bouncing about in here */
+        for (uint32_t i = 0; i < _chunk[_world.here].cells; i++) if (_glow[_world.here][i] > glow) glow = _glow[_world.here][i];
+        glow = _as_seen(glow >> 5 > 128 ? 128 : glow >> 5);
+        if (glow > bright) bright = glow;
+        if (bright < 6) return;
+    }
+    static struct { int16_t x, y; uint32_t s; } o[AR_VERTS];
+    const ar_vert_t *a = ar_vert[_arm.a], *b = ar_vert[_arm.b], *r = ar_vert[AR_DRAW];
+    const int32_t part = _arm.part, rest = _arm.rest;
+    const bool held = _arm.held;
+    for (uint32_t i = 0; i < AR_VERTS; i++, a++, b++, r++) {
+        int32_t x = a->x, y = a->y, l = held ? a->held : a->ahead;
+        if (part) {
+            x += (b->x - x) * part >> 8; y += (b->y - y) * part >> 8;
+            l += ((held ? b->held : b->ahead) - l) * part >> 8;
+        }
+        if (rest < 256) { x = r->x + ((x - r->x) * rest >> 8); y = r->y + ((y - r->y) * rest >> 8); }
+        o[i].x = (int16_t)x; o[i].y = (int16_t)y;
+        const uint32_t s = (uint32_t)l * bright >> 10;
+        o[i].s = s > 63 ? 63 : s;
+    }
+    const ar_pose_t * const p = &ar_pose[rest < 128 ? AR_DRAW : part < 128 ? _arm.a : _arm.b];
+    const uint8_t *q = &ar_order[p->first];
+    for (uint32_t n = p->n; n > 0; n--, q++) {
+        if (*q >= AR_ARROW_Q && !held) continue;
+        if (_narms >= ARMS_END) break;
+        const uint16_t * const k = ar_quad[*q], * const c = ar_paint[ar_mat[*q]];
+        const int16_t v[8] = { o[k[0]].x, o[k[0]].y, o[k[1]].x, o[k[1]].y, o[k[2]].x, o[k[2]].y, o[k[3]].x, o[k[3]].y };
+        _overlay(_w_shade, v, (uint32_t)c[o[k[0]].s] << 16 | c[o[k[1]].s], (uint32_t)c[o[k[2]].s] << 16 | c[o[k[3]].s]);
     }
 }
 
@@ -651,32 +782,36 @@ static uint32_t
 _do_job(void)
 {
     const uint32_t job = _go + 1;
+    const uint16_t t0 = cpu_frt_count_get();
     SETTLE();
     _go = job;
     _build(0);
+#ifndef NO_HANDS
+    _arms();
+#endif
 #ifdef ONE_CPU
     _build(1);
 #endif
     const uint16_t t = cpu_frt_count_get();
     while (_gone != job) for (volatile uint32_t i = 0; i < 8; i++) { }
     FRESH();                            /* what the slave wrote */
+#if !defined ONE_CPU && !defined EVEN
+    /* share the work out better next time, unless it's near enough or nothing's moved: then who draws what mustn't change,
+     * or edges two quads share would flicker */
+    static int32_t was[3], still = 0;
+    if (was[0] == _cam.x && was[1] == _cam.z && was[2] == _view[2][0] + _view[2][1]) still++; else still = 0;
+    was[0] = _cam.x; was[1] = _cam.z; was[2] = _view[2][0] + _view[2][1];
+    const int32_t mine = (uint16_t)(t - t0), its = _t_slave, more = mine - its;
+    const int32_t off = more < 0 ? -more : more;
+    if (off > (still < 20 ? 200 : 600) && still < 150) {        /* a millisecond; or three, when cells are still arriving */
+        const int32_t to = (int32_t)_share + more * 320 / (mine + its);
+        _share = (uint32_t)(to < 200 ? 200 : to > 860 ? 860 : to);
+    }
+#endif
     return (uint16_t)(cpu_frt_count_get() - t);
 }
 
-static void __unused
-_rgb_quad(const int16_vec2_t *v, uint32_t grd)
-{
-    static const vdp1_cmdt_draw_mode_t gouraud = { .cc_mode = 4 };
-    vdp1_cmdt_t *c = &_cmdts[_ncmd++];
-    memset(c, 0, sizeof(*c));
-    vdp1_cmdt_polygon_set(c);
-    vdp1_cmdt_color_set(c, RGB1555(1, 16, 16, 16));     /* gouraud's 16 is neutral: the tables are the colours */
-    vdp1_cmdt_draw_mode_set(c, gouraud);
-    vdp1_cmdt_vtx_set(c, v);
-    vdp1_cmdt_gouraud_base_set(c, (vdp1_vram_t)&_vram.gouraud_base[grd]);
-}
-
-/* Join the buckets far to near, then the flame and the hands' stand-in on top. */
+/* Join the buckets far to near, then the flame, the arrow and the arms on top. */
 static void
 _finish(void)
 {
@@ -688,29 +823,11 @@ _finish(void)
             link = &_cmdts[_half[k].tail[b]].cmd_link;
         }
     _ncmd = _half[0].next > _half[1].next ? _half[0].next : _half[1].next;
-    *link = (uint16_t)(_ncmd << 2);
-#ifndef NO_HANDS
-    if (_light_cam.z >= NEAR_Z && _bright > 0) {
-        vert_t f = { .x = _light_cam.x, .y = _light_cam.y, .z = _light_cam.z };
-        _vert_finish(&f);
-        int32_t s = (12 * 1024) / f.z;
-        if (s < 2) s = 2;
-        if (s > 24) s = 24;
-        for (uint32_t k = 0; k < 2; k++, s = (s + 1) / 2) {
-            const int16_vec2_t v[4] = {
-                INT16_VEC2_INITIALIZER((int16_t)f.sx, (int16_t)(f.sy - 2 * s)), INT16_VEC2_INITIALIZER((int16_t)(f.sx + s), f.sy),
-                INT16_VEC2_INITIALIZER((int16_t)f.sx, (int16_t)(f.sy + s)), INT16_VEC2_INITIALIZER((int16_t)(f.sx - s), f.sy)
-            };
-            _rgb_quad(v, k);
-        }
+    if (_narms > FIRST) {                                       /* then the arms, over everything */
+        *link = FIRST << 2;
+        link = &_cmdts[_narms - 1].cmd_link;
     }
-    const int16_t in = (int16_t)(_pull * 40 >> 8), dn = (int16_t)(_pull * 24 >> 8);      /* it goes back as you draw */
-    const int16_vec2_t hand[4] = {
-        INT16_VEC2_INITIALIZER((int16_t)(216 + in), (int16_t)(176 + dn)), INT16_VEC2_INITIALIZER((int16_t)(264 + in), (int16_t)(164 + dn)),
-        INT16_VEC2_INITIALIZER(319, 223), INT16_VEC2_INITIALIZER((int16_t)(204 + in), 223)
-    };
-    _rgb_quad(hand, 2);
-#endif
+    *link = (uint16_t)(_ncmd << 2);
     memset(&_cmdts[_ncmd], 0, sizeof(vdp1_cmdt_t));
     vdp1_cmdt_end_set(&_cmdts[_ncmd++]);
     _list.count = (uint16_t)_ncmd;
@@ -739,14 +856,6 @@ _video_init(void)
     vdp1_vram_partitions_get(&_vram);
     memcpy((void *)_vram.texture_base, cv_tex, CV_TEX_BYTES);
     _tex0 = (uint16_t)(((uintptr_t)_vram.texture_base >> 3) & 0xFFFF);
-    static const rgb1555_t g[3][4] = {
-        { RGB1555_INITIALIZER(1, 20, 5, 0), RGB1555_INITIALIZER(1, 31, 14, 2), RGB1555_INITIALIZER(1, 31, 18, 4), RGB1555_INITIALIZER(1, 31, 14, 2) },
-        { RGB1555_INITIALIZER(1, 31, 20, 6), RGB1555_INITIALIZER(1, 31, 28, 14), RGB1555_INITIALIZER(1, 31, 31, 26), RGB1555_INITIALIZER(1, 31, 28, 14) },
-        { RGB1555_INITIALIZER(1, 14, 8, 4), RGB1555_INITIALIZER(1, 31, 21, 12), RGB1555_INITIALIZER(1, 12, 7, 4), RGB1555_INITIALIZER(1, 3, 2, 1) }
-    };
-    for (uint32_t i = 0; i < 3; i++)
-        for (uint32_t k = 0; k < 4; k++) _vram.gouraud_base[i].colors[k] = g[i][k];
-
     /* a texel's 16 colours at the middle brightness, for each material: the low 5 bits are the brightness, the next 4
      * the colour, so gouraud's "red" slides a pixel between darkened palettes */
     _lut0 = (uint16_t)(((uintptr_t)_vram.clut_base >> 3) & 0xFFFF);
@@ -792,11 +901,16 @@ _video_init(void)
     vdp1_cmdt_link_type_set(&t, VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
     _w_poly = t.cmd_ctrl;
     _w_flat = t.cmd_pmod;
+    static const vdp1_cmdt_draw_mode_t shade = { .cc_mode = 4 };
+    vdp1_cmdt_draw_mode_set(&t, shade);
+    _w_shade = t.cmd_pmod;
 }
 
 /* ------------------------------------------------------------------ the arrow */
 
-enum { HELD, FLYING, OUT, LIGHTING };
+enum { HELD, FLYING, OUT, DARK, LIGHTING };
+#define DARK_TIME 70            /* a new arrow, by feel */
+#define STRIKE_TIME 36          /* and from the spark to its being on the string */
 
 /* The draw: quick at first, then slower and slower (the same curve as the animation: 1 - e^-3.6t). In 1/60 s. */
 #define DRAW_TIME MO_DRAW
@@ -970,8 +1084,9 @@ main(void)
     smpc_peripheral_digital_t pad;
     memset(&pad, 0, sizeof(pad));
     int32_t yaw = CV_START_YAW, pitch = 0, rolling = 0, drawing = -1, state = HELD, fade = 256;
+    int32_t since = 0, after = -1;                      /* into the shot, the dark or the strike; and the roll, till his arms are home */
     cv_walker me = { { CV_START_X, CV_START_Y, CV_START_Z }, 0, true };
-    int32_t eye_y = me.p.y;
+    int32_t eye_y = me.p.y, shot_up = 256;
     bool here = false;                                  /* false: waiting for the disc before anything can be shown */
     uint32_t last = _vblanks, t0 = last, s0 = 0, frames = 0;
     uint32_t t_move = 0, t_wait = 0, t_build = 0, t_vdp1 = 0, quads = 0;
@@ -1067,13 +1182,12 @@ main(void)
 #ifdef AUTO_SHOOT
             pull = drawing < DRAW_TIME;
 #endif
-            if (roll && here && !rolling && !me.falling) { rolling = 1; drawing = -1; }
-            if (state == HELD && !rolling) {
+            if (roll && here && after < 0 && !me.falling) { rolling = 1; after = 0; drawing = -1; }
+            if (state == HELD && after < 0) {
                 if (pull) drawing = drawing < 0 ? 0 : drawing + dt;
                 else if (drawing >= 0) shoot = true;
             }
         }
-        _pull = drawing < 0 ? 0 : _drawn_to(drawing);
 #ifdef HOLD_YAW
         yaw = HOLD_YAW;
 #endif
@@ -1087,7 +1201,7 @@ main(void)
             me = (cv_walker){ STOP(stop), 0, true };
             yaw = ((sv >> 2) & 3) * 1024 + 300;
             _detail = (uint32_t)sv & 3;
-            pitch = 0; drawing = -1; _pull = 0;
+            pitch = 0; drawing = -1;
             shoot = false;
             fwd = side = 0;
         }
@@ -1151,6 +1265,15 @@ main(void)
         eye_y = me.falling ? me.p.y : eye_y + (me.p.y - eye_y) / 2;     /* knees */
         _cam = (vec_t){ me.p.x, eye_y + EYE, me.p.z };
         vec_t lit;
+        if (after >= 0) {
+            after = rolling ? rolling - 1 : after + dt;
+            if (after >= ar_pose[AR_ROLL + AR_ROLL_N - 1].t) after = -1;
+        }
+        _arm.held = state == HELD || state == LIGHTING;
+        if (after >= 0) _arm_set(AR_ROLL, AR_ROLL_N, after);
+        else if (state == HELD) _arm_set(AR_DRAW, AR_DRAW_N, drawing);
+        else if (state == LIGHTING) _arm_set(AR_STRIKE, AR_STRIKE_N, since);
+        else { _arm_set(AR_LOOSE, AR_LOOSE_N, state == FLYING ? since : 999); _arm.rest = shot_up; }
         if (mo) {
             const int32_t e[2] = { TURNED(mo->eye[0], mo->eye[2]) }, f[2] = { TURNED(mo->flame[0], mo->flame[2]) };
             lit = (vec_t){ _cam.x + f[0], _cam.y + mo->flame[1], _cam.z + f[1] };
@@ -1164,8 +1287,8 @@ main(void)
             }
             for (uint32_t i = 0; i < 5 && cv_dist(&_world, _cam) < 130; i++) _cam.y += 50;
         } else {                                                /* where the arrow's head is as you draw */
-            const int32_t x = drawing < 0 ? 0 : drawing > MO_DRAW ? 4096 : drawing * 4096 / MO_DRAW, i = x >> 8, part = x & 255;
-            const int16_t * const p = mo_draw[i], * const q = mo_draw[i < 16 ? i + 1 : 16];
+            const int16_t * const p = ar_pose[_arm.a].flame, * const q = ar_pose[_arm.b].flame;
+            const int32_t part = _arm.part;
             const vec_t o = _from_view(p[0] + ((q[0] - p[0]) * part >> 8), p[1] + ((q[1] - p[1]) * part >> 8), p[2] + ((q[2] - p[2]) * part >> 8));
             lit = (vec_t){ _cam.x + o.x, _cam.y + o.y, _cam.z + o.z };
         }
@@ -1181,11 +1304,16 @@ main(void)
         if (mo && rolling == MO_ROLL + 1) { rolling = 0; yaw += 2048; pitch = 0; }
         if (state == HELD && shoot) {                           /* it leaves from the bow, for where you're looking 15 m off */
             state = FLYING;
-            const int32_t v = SLOWEST + ((FASTEST - SLOWEST) * _pull >> 8);
+            const int32_t v = SLOWEST + ((FASTEST - SLOWEST) * _drawn_to(drawing) >> 8);
+            _speed = v;
+            shot_up = _drawn_to(drawing * 20 / 9);              /* a quick shot kicks less */
+            since = 0;
+            _arm_set(AR_LOOSE, AR_LOOSE_N, 0); _arm.held = false; _arm.rest = shot_up;
             const vec_t o = { _light.x - _cam.x, _light.y - _cam.y, _light.z - _cam.z };
             _vel = _from_view(-v * _seen_as(0, o.x, o.y, o.z) / 15360, v * (_scheme[scheme].up ? 256 : 1536) / 15360 - v * _seen_as(1, o.x, o.y, o.z) / 15360, v);    /* retro can't look up: 5 degrees more of arc */
-            drawing = -1; _pull = 0;
+            drawing = -1;
         } else if (state == FLYING) {
+            since += dt;
             for (int32_t i = 0; i < dt * 2 && state == FLYING; i++) {
                 const vec_t n = { _light.x + _vel.x / 2, _light.y + _vel.y / 2, _light.z + _vel.z / 2 };
                 if (cv_dist(&_world, n) < 80) { state = OUT; fade = 256; } else _light = n;
@@ -1195,10 +1323,15 @@ main(void)
             while (fall >= 4) { _vel.y -= 3; fall -= 4; }       /* 2.5 m/s2: it's an arrow, not a stone */
         } else if (state == OUT) {
             fade -= 24 * dt;
-            if (fade <= 0) { fade = 0; state = LIGHTING; }
-        } else if (state == LIGHTING) {
-            fade += 14 * dt;
-            if (fade >= 256) { fade = 256; state = HELD; }
+            if (fade <= 0) { fade = 0; since = 0; state = DARK; }
+        } else if (state == DARK) {
+            since += dt;
+            if (since >= DARK_TIME && after < 0) { since = 0; state = LIGHTING; }
+        } else if (state == LIGHTING) {                         /* a flash off the flint, nearly out, then it catches */
+            static const int16_t catch[10] = { 384, 64, 38, 77, 115, 154, 192, 230, 256, 256 };
+            fade = catch[since < 18 ? since / 2 : 9];
+            since += dt;
+            if (since >= STRIKE_TIME) { fade = 256; state = HELD; }
         }
         _bright = (uint32_t)fade;
 #ifdef BRIGHT

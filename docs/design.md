@@ -440,7 +440,11 @@ This leans towards horror: the moment of darkness after each shot is where the f
 - The draw follows the animation's curve: half power in 0.4 s, full in 2.3 s. Arrows leave at 7 m/s for a tap, up to 30 m/s.
 - Looking stops at 65 degrees up or down. The roll takes 1.1 seconds, carries you 2 m forward and ends level.
 - Turning the camera freely costs about 0.6 ms a frame more than turning it left and right only.
-- Until the arms are ported, an orange block stands in for the hand and slides back as you draw.
+- **The arms are on the Saturn (31 Dec 2026).** They're only ever seen from his eyes, so `tools/arms/export_arms.py` works nearly everything out beforehand for 90 poses: where each corner is on the screen, how the flame on the arrow lights it (with shadows), how a flame ahead of him lights it, and which quads show, in the order to draw them. The console slides between poses. About 50 quads a pose, 156 KB. Run it after changing the .blend, or on a fresh copy, before building the cave (its output is in the git-ignored `saturn/cave/gen`).
+- The arms' brightness follows the flame's flicker, its distance once it's shot, and whatever light is still bouncing about in that part of the cave. When the cave's black, so are they.
+- After a shot: the flame dies, about 1.2 s of dark while he finds an arrow, then the strike: a flash, nearly out, then it catches. 0.6 s from spark to string.
+- A weak shot kicks the bow less than a full one.
+- **The two CPUs now share the work by the clock.** Each frame they time themselves and the split moves so that both finish together. That paid for the arms: the heaviest views take 29.5 to 32.7 ms in Mednafen, and 30 fps needs 33.3. The timings are Mednafen's; the real Saturn's are still to come.
 - Known: a black sliver can show at the screen's edge when you're pressed right up against rock (pieces that reach behind the eye are dropped).
 - `saturn/play.py` presses buttons and takes pictures, for testing.
 

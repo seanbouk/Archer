@@ -16,6 +16,7 @@ There's no game yet, only spikes. Start with [docs/design.md](docs/design.md): t
 The cave (`saturn/cave`) is made from a text file of nodes and tunnels, and its walk test checks you can always get out:
 
     python tools/cave/make_cave.py levels/first.txt private/sim/textures.json saturn/cave
+    blender -b art/arms.blend -P tools/arms/export_arms.py
     wsl -d Ubuntu-24.04 -- bash saturn/build.sh cave
     wsl -d Ubuntu-24.04 -- bash tools/cave/walk_test.sh
 
