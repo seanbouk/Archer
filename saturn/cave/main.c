@@ -134,6 +134,7 @@ static int32_t _speed = 1;      /* and how fast it was shot */
 static uint32_t _detail = DETAIL;
 
 static volatile uint32_t _vblanks;
+static volatile bool _swap;             /* a frame's being drawn, and hasn't been let onto the screen yet */
 static volatile uint16_t _t_drawn;
 static volatile bool _drawn;
 
@@ -217,6 +218,8 @@ static void
 _vblank_out(void *work __unused)
 {
     _vblanks++;
+    if (_swap) { vdp1_sync(); _swap = false; }          /* it goes up at the next one: 30 fps, evenly. Swapping as soon as it's
+                                                         * drawn gave a mix of 60ths and 30ths, which looks worse */
     smpc_peripheral_intback_issue();
 }
 
@@ -662,7 +665,7 @@ _slave_entry(void)
 
 /* Everything about a pose was worked out beforehand (tools/arms/export_arms.py): where its corners are on the screen,
  * how they're lit, what to draw and in what order. So this only slides from one pose to the next. */
-static struct { uint32_t a, b; int32_t part, rest; bool held; } _arm;    /* between poses a and b (Q8); that far from resting (Q8); arrow in hand */
+static struct { uint32_t a, b; int32_t part, rest; bool held, arrow; } _arm;    /* between poses a and b (Q8); that far from resting (Q8); the light's in his hand; there's an arrow in it */
 static uint32_t _narms = FIRST;
 
 static void
@@ -769,7 +772,7 @@ _arms(void)
     const ar_pose_t * const p = &ar_pose[rest < 128 ? AR_DRAW : part < 128 ? _arm.a : _arm.b];
     const uint8_t *q = &ar_order[p->first];
     for (uint32_t n = p->n; n > 0; n--, q++) {
-        if (*q >= AR_ARROW_Q && !held) continue;
+        if (*q >= AR_ARROW_Q && !_arm.arrow) continue;
         if (_narms >= ARMS_END) break;
         const uint16_t * const k = ar_quad[*q], * const c = ar_paint[ar_mat[*q]];
         const int16_t v[8] = { o[k[0]].x, o[k[0]].y, o[k[1]].x, o[k[1]].y, o[k[2]].x, o[k[2]].y, o[k[3]].x, o[k[3]].y };
@@ -908,9 +911,9 @@ _video_init(void)
 
 /* ------------------------------------------------------------------ the arrow */
 
-enum { HELD, FLYING, OUT, DARK, LIGHTING };
-#define DARK_TIME 70            /* a new arrow, by feel */
-#define STRIKE_TIME 36          /* and from the spark to its being on the string */
+enum { HELD, FLYING, OUT, LIGHTING };
+#define HURRY 3                 /* he's this much quicker finding a new arrow once the last one's out: there's next to no dark */
+#define STRIKE_TIME 36          /* from the spark to its being on the string, in the animation's time: it's played half as fast again */
 
 /* The draw: quick at first, then slower and slower (the same curve as the animation: 1 - e^-3.6t). In 1/60 s. */
 #define DRAW_TIME MO_DRAW
@@ -1084,7 +1087,7 @@ main(void)
     smpc_peripheral_digital_t pad;
     memset(&pad, 0, sizeof(pad));
     int32_t yaw = CV_START_YAW, pitch = 0, rolling = 0, drawing = -1, state = HELD, fade = 256;
-    int32_t since = 0, after = -1;                      /* into the shot, the dark or the strike; and the roll, till his arms are home */
+    int32_t since = 0, after = -1;                      /* into the shot and the new arrow, or the strike; and the roll, till his arms are home */
     cv_walker me = { { CV_START_X, CV_START_Y, CV_START_Z }, 0, true };
     int32_t eye_y = me.p.y, shot_up = 256;
     bool here = false;                                  /* false: waiting for the disc before anything can be shown */
@@ -1269,11 +1272,15 @@ main(void)
             after = rolling ? rolling - 1 : after + dt;
             if (after >= ar_pose[AR_ROLL + AR_ROLL_N - 1].t) after = -1;
         }
-        _arm.held = state == HELD || state == LIGHTING;
+        _arm.held = _arm.arrow = state == HELD || state == LIGHTING;
         if (after >= 0) _arm_set(AR_ROLL, AR_ROLL_N, after);
         else if (state == HELD) _arm_set(AR_DRAW, AR_DRAW_N, drawing);
         else if (state == LIGHTING) _arm_set(AR_STRIKE, AR_STRIKE_N, since);
-        else { _arm_set(AR_LOOSE, AR_LOOSE_N, state == FLYING ? since : 999); _arm.rest = shot_up; }
+        else {
+            _arm_set(AR_LOOSE, AR_LOOSE_N, since);
+            _arm.rest = since <= 20 ? shot_up : since >= AR_NEW ? 256 : shot_up + (256 - shot_up) * (since - 20) / (AR_NEW - 20);
+            _arm.arrow = since >= AR_NEW;
+        }
         if (mo) {
             const int32_t e[2] = { TURNED(mo->eye[0], mo->eye[2]) }, f[2] = { TURNED(mo->flame[0], mo->flame[2]) };
             lit = (vec_t){ _cam.x + f[0], _cam.y + mo->flame[1], _cam.z + f[1] };
@@ -1308,7 +1315,7 @@ main(void)
             _speed = v;
             shot_up = _drawn_to(drawing * 20 / 9);              /* a quick shot kicks less */
             since = 0;
-            _arm_set(AR_LOOSE, AR_LOOSE_N, 0); _arm.held = false; _arm.rest = shot_up;
+            _arm_set(AR_LOOSE, AR_LOOSE_N, 0); _arm.held = _arm.arrow = false; _arm.rest = shot_up;
             const vec_t o = { _light.x - _cam.x, _light.y - _cam.y, _light.z - _cam.z };
             _vel = _from_view(-v * _seen_as(0, o.x, o.y, o.z) / 15360, v * (_scheme[scheme].up ? 256 : 1536) / 15360 - v * _seen_as(1, o.x, o.y, o.z) / 15360, v);    /* retro can't look up: 5 degrees more of arc */
             drawing = -1;
@@ -1322,15 +1329,15 @@ main(void)
             fall += dt;
             while (fall >= 4) { _vel.y -= 3; fall -= 4; }       /* 2.5 m/s2: it's an arrow, not a stone */
         } else if (state == OUT) {
+            since += HURRY * dt;
             fade -= 24 * dt;
-            if (fade <= 0) { fade = 0; since = 0; state = DARK; }
-        } else if (state == DARK) {
-            since += dt;
-            if (since >= DARK_TIME && after < 0) { since = 0; state = LIGHTING; }
-        } else if (state == LIGHTING) {                         /* a flash off the flint, nearly out, then it catches */
-            static const int16_t catch[10] = { 384, 64, 38, 77, 115, 154, 192, 230, 256, 256 };
-            fade = catch[since < 18 ? since / 2 : 9];
-            since += dt;
+            if (fade < 0) fade = 0;
+            if (fade == 0 && since >= AR_READY) { since = 0; state = LIGHTING; }
+        } else if (state == LIGHTING) {                         /* a flash off the flint, it dips, then it catches */
+            static const int16_t catch[10] = { 384, 150, 110, 130, 150, 170, 190, 215, 240, 256 };
+            if (after >= 0) fade = since * 10 < 256 ? since * 10 : 256;         /* in a roll it just catches */
+            else fade = catch[since < 18 ? since / 2 : 9];
+            since += (dt * 3 + 1) / 2;
             if (since >= STRIKE_TIME) { fade = 256; state = HELD; }
         }
         _bright = (uint32_t)fade;
@@ -1357,6 +1364,7 @@ main(void)
         t_move += (uint16_t)(f1 - f0);
         t_build += (uint16_t)(f2 - f1);
 
+        while (_swap) { }
         vdp1_sync_wait();
         static uint16_t t_start = 0;
         const uint32_t took = _drawn ? (uint16_t)(_t_drawn - t_start) : 0;
@@ -1398,7 +1406,7 @@ main(void)
         _drawn = false;
         t_start = cpu_frt_count_get();
         vdp1_sync_render();
-        vdp1_sync();
+        _swap = true;
 
         frames++;
         const uint32_t el = _vblanks - t0;

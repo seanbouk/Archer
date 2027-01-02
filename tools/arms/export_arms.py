@@ -27,8 +27,11 @@ JIT = [Vector([rnd.gauss(0, .015) for _ in range(3)]) for _ in range(12)]
 
 # the clips: frames of the film to keep
 D, L, S, R = mark["draw"], mark["loose"], mark["strike"], mark["roll"]
+# after a shot: the kick, then the reach for a new arrow, which is mostly out of sight, so quicker than the film. Frame: 60ths of a second
+A = mark["new arrow"]
+LOOSE = {L + x: x * 2 for x in (1, 2, 3, 4, 5, 6, 8, 10)} | {L + 14: 24, L + 18: 28, L + 22: 32, L + 27: 38, A + 12: 44} | {A + 12 + 2 * i: 44 + 3 * i for i in range(1, 7)} | {S: 65}
 draw = sorted({round(D + 70 * (i / 24) ** 1.6, 1) for i in range(25)})
-CLIPS = dict(draw=draw, loose=[L + x for x in (1, 2, 3, 4, 5, 6, 8, 10, 13, 17, 22, 27)], strike=[S + x for x in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 18)], roll=[R + i for i in range(34)] + [R + 35, R + 38, R + 42])
+CLIPS = dict(draw=draw, loose=list(LOOSE), strike=[S + x for x in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 18)], roll=[R + i for i in range(34)] + [R + 35, R + 38, R + 42])
 
 quads, mats, first, nv = [], [], [], 0
 for o in obs:
@@ -130,7 +133,7 @@ def pose(f):
 out, times, clips = [], [], []
 for name, fr in CLIPS.items():
     clips.append((name, len(out), len(fr)))
-    for f in fr: out.append(pose(f)); times.append(round((f - (fr[0] if name in ("draw", "strike", "roll") else L)) * 2))
+    for f in fr: out.append(pose(f)); times.append(LOOSE[f] if name == "loose" else round((f - fr[0]) * 2))
 most = max(len(o[3]) for o in out)
 srgb = lambda v: 12.92 * v if v <= .0031308 else 1.055 * v ** (1 / 2.4) - .055
 light = [srgb(c) for c in (1.0, .61, .30)]
@@ -154,7 +157,9 @@ hd = f"""/* Made by tools/arms/export_arms.py from art/arms.blend: don't edit. *
 #define AR_MOST {most}               /* the most drawn in any pose */
 typedef struct {{ int16_t x, y; uint8_t held, ahead; }} ar_vert_t;     /* on the screen; lit by the flame on the arrow, or by one ahead */
 typedef struct {{ int16_t t; int16_t flame[3]; uint16_t first, n; }} ar_pose_t;     /* 60ths of a second into its clip; the flame as seen (Q10); its quads in ar_order */
-""" + "".join(f"#define AR_{n.upper()} {a}\n#define AR_{n.upper()}_N {c}\n" for n, a, c in clips) + """extern const ar_vert_t ar_vert[][AR_VERTS];
+""" + "".join(f"#define AR_{n.upper()} {a}\n#define AR_{n.upper()}_N {c}\n" for n, a, c in clips) + f"""#define AR_NEW {LOOSE[A + 12]}                 /* into AR_LOOSE: when there's a new arrow in his hand */
+#define AR_READY {LOOSE[S]}               /* and when it's at the flint */
+""" + """extern const ar_vert_t ar_vert[][AR_VERTS];
 extern const ar_pose_t ar_pose[];
 extern const uint8_t ar_order[];
 extern const uint16_t ar_quad[AR_QUADS][4];
