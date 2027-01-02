@@ -11,6 +11,7 @@ SH_SRCS:= \
 	main.c \
 	gen/cave_data.c \
 	gen/arms_data.c \
+	gen/map_data.c \
 	disc.c \
 	cave.c
 

@@ -12,7 +12,7 @@
  * tests: more or fewer pieces, whatever is truly black painted blue, and a survey (every 3 m of the cave, four ways, at
  * all four details).
  * Test builds: BLUE, AT=<stop on the tour>, HOLD_YAW=<4096ths>, HOLD_PITCH=<4096ths>, RETRO, HOLD_LIGHT=<metres ahead>, BRIGHT=<of 256>, DETAIL=0..3,
- * RELIGHT_AT=<Q10 metres>, AUTO_WALK (goes round the tour by itself), AUTO_SHOOT, AUTO_ROLL, AUTO_DRAW, PAUSED, NO_HUD, NO_HANDS, SURVEY, ONE_CPU, EVEN (doesn't rebalance the CPUs), NO_CULL (draws every cell in the
+ * RELIGHT_AT=<Q10 metres>, AUTO_WALK (goes round the tour by itself), AUTO_SHOOT, AUTO_ROLL, AUTO_DRAW, NO_SHADOWS, PAUSED, NO_HUD, NO_HANDS, SURVEY, ONE_CPU, EVEN (doesn't rebalance the CPUs), NO_CULL (draws every cell in the
  * list: the picture has to be the same), FLOOR_BIAS=<eighths of a metre>, HIGH=<blocks of high work RAM>.
  */
 #include <yaul.h>
@@ -23,6 +23,7 @@
 #include "disc.h"
 #include "motion.h"
 #include "arms_data.h"
+#include "map_data.h"
 
 #define CX 160
 #define CY 112
@@ -35,7 +36,7 @@
 #define BLACK 2016              /* a plain black, for unlit rock with something lit behind it */
 
 #define NBUCKETS 384            /* 12.5 cm of depth each */
-#define MAX_CMDS 2000
+#define MAX_CMDS 2100
 #ifdef NO_WIPE
 #define FIRST 2                 /* after the clip and the origin */
 #else
@@ -43,7 +44,7 @@
 #endif
 #define WIPE_Y 160              /* the VDP1 clears itself in vertical blank only, and runs out of time at line 198 (180 by the book) */
 #define NO_CMD 0xFFFF
-#define ARMS_END 96              /* the arms, the arrow and the flame come first, before either CPU's rock */
+#define ARMS_END 176             /* the arms, the arrow and the flame come first, before either CPU's rock */
 #define BLOCK 16                /* the CPUs take turns at blocks of commands, so neither waits for the other */
 
 #ifndef DETAIL
@@ -113,6 +114,9 @@ static volatile uint16_t _t_slave __uncached;                   /* how long it t
 static vdp1_cmdt_t _cmdts[MAX_CMDS] __aligned(32);
 static vdp1_cmdt_list_t _list = { .cmdts = _cmdts, .count = 0 };
 static vdp1_vram_partitions_t _vram;
+/* How far the flame's light gets, seen from above, in each of 256 directions. There's only ever one floor at a place, so
+ * that's all a shadow takes. Each is found when it's first needed. */
+typedef struct { uint32_t stamp; uint32_t at[257]; int16_t far[257]; } reach_t;
 /* each CPU's half of the draw list, and its working space */
 typedef struct {
     uint16_t head[NBUCKETS], tail[NBUCKETS];
@@ -121,6 +125,7 @@ typedef struct {
     uint8_t lg[5][5];
     vert_t v[256];              /* the cell being drawn */
     uint32_t lit[CV_BLOCKS * CV_SHADES];        /* a corner's light, with the frame it's for on top */
+    reach_t reach;
 } __aligned(16) half_t;
 static half_t _half[2];
 static uint32_t _ncmd, _stamp;
@@ -132,6 +137,8 @@ static int32_t _view[3][3];     /* the camera's right, up and forward, Q28 */
 static uint32_t _bright;        /* the flame, Q8 */
 static int32_t _speed = 1;      /* and how fast it was shot */
 static uint32_t _detail = DETAIL;
+static uint32_t _fine = DETAIL;   /* the same, but a step coarser once the flame's not beside what's near you */
+static bool _shadows;           /* only once the arrow's left the bow: till then it's by your eye, and hides its own shadows */
 
 static volatile uint32_t _vblanks;
 static volatile bool _swap;             /* a frame's being drawn, and hasn't been let onto the screen yet */
@@ -231,6 +238,10 @@ _sprite_end(void)
 
 /* ------------------------------------------------------------------ light */
 
+/* The SH-2's divider works while the CPU gets on: start it, and collect 39 cycles later. */
+#define DIVU_DVSR (*(volatile int32_t *)0xFFFFFF00)
+#define DIVU_DVDNT (*(volatile int32_t *)0xFFFFFF04)
+
 /* The arrow's light on a surface with normal n (Q14), d (Q10) away: I cos / max(d2, 0.35), Q12. */
 static inline uint32_t
 _arrow(int32_t nx, int32_t ny, int32_t nz, int32_t dx, int32_t dy, int32_t dz)
@@ -257,12 +268,57 @@ _bounce(const uint16_t *k)
     return (uint32_t)(d[k[0]] + d[k[1]] + d[k[2]] + d[k[3]]) >> 2;
 }
 
+/* Go that way until there's rock. Distances are along whichever of x and z it goes further in. */
+static int32_t __noinline
+_reach_find(reach_t *o, uint32_t i, const vec_t *light)
+{
+    const uint32_t k = i >> 5 & 7, r = k & 1 ? 32 - (i & 31) : i & 31;          /* which eighth of the way round, and how far off its axis */
+    /* eighths: +x to +z, +z from +x, +z to -x, -x from +z ... */
+    static const int8_t way[8][3] = { { 1, 1, 0 }, { 1, 1, 1 }, { -1, 1, 1 }, { -1, 1, 0 }, { -1, -1, 0 }, { -1, -1, 1 }, { 1, -1, 1 }, { 1, -1, 0 } };
+    const int32_t a = way[k][2] ? (int32_t)r * way[k][0] : 32 * way[k][0], b = way[k][2] ? 32 * way[k][1] : (int32_t)r * way[k][1];
+    const int32_t x0 = light->x - CV_PLAN_X, z0 = light->z - CV_PLAN_Z;
+    int32_t t = 256;
+    while (t < DARK_AT) {
+        const int32_t x = x0 + (a * t >> 5), z = z0 + (b * t >> 5);
+        if ((uint32_t)x >= (CV_PLAN_W - 1) << 9 || (uint32_t)z >= (CV_PLAN_H - 1) << 9) break;
+        const int8_t * const g = &cv_plan[(z >> 9) * CV_PLAN_W + (x >> 9)];
+        int32_t d = g[0];
+        if (d < 32) {
+            const int32_t u = x & 511, v = z & 511, e = g[0] * 512 + (g[1] - g[0]) * u, f = g[CV_PLAN_W] * 512 + (g[CV_PLAN_W + 1] - g[CV_PLAN_W]) * u;
+            d = (e + ((f - e) * v >> 9)) >> 4;
+            if (d < -60 && t > 500) break;
+        } else d = (d << 5) - 500;
+        t += d > 240 ? d - (d >> 2) : 180;
+    }
+    o->at[i] = o->stamp;
+    return o->far[i] = (int16_t)(t > DARK_AT ? DARK_AT : t);
+}
+
+/* Does the flame's light get here? 256: yes. */
+static inline __always_inline uint32_t
+_lit_at(reach_t *o, const vec_t *light, int32_t x, int32_t z)
+{
+    const int32_t dx = x - light->x, dz = z - light->z, ax = dx < 0 ? -dx : dx, az = dz < 0 ? -dz : dz;
+    const int32_t l = ax > az ? ax : az;
+    if (l < 700) return 256;
+    DIVU_DVSR = l;
+    DIVU_DVDNT = (ax > az ? az : ax) << 5;
+    const uint32_t k = dz >= 0 ? (dx >= 0 ? (ax > az ? 0 : 1) : (ax > az ? 3 : 2)) : (dx < 0 ? (ax > az ? 4 : 5) : (ax > az ? 7 : 6));
+    const uint32_t r = (uint32_t)DIVU_DVDNT, i = k & 1 ? k * 32 + 31 - (r > 31 ? 31 : r) : k * 32 + (r > 31 ? 31 : r), j = (i + 1) & 255;
+    int32_t f = o->at[i] == o->stamp ? o->far[i] : _reach_find(o, i, light);
+    const int32_t g = o->at[j] == o->stamp ? o->far[j] : _reach_find(o, j, light);
+    if (g > f) f = g;                                           /* the further: rather a thin shadow than a speckled wall */
+    f += 1100 - l;
+    return f <= 0 ? 0 : f >= 512 ? 256 : (uint32_t)f >> 1;
+}
+
 static uint32_t __noinline
 _light_corner(half_t *w, const chunk_t *h, uint32_t i, const vec_t *light)
 {
     const int16_t * const c = &h->spos[i * 3], * const n = &h->snrm[i * 3];
     uint32_t e = _arrow(n[0], n[1], n[2], light->x - c[0], light->y - c[1], light->z - c[2]);
     if (e > 32767) e = 32767;
+    if (_shadows && e > FAINT) e = e * _lit_at(&w->reach, &_light, c[0] + h->ix->org[0], c[2] + h->ix->org[2]) >> 8;
     e += _bounce(&h->snear[i * 4]);
     w->lit[h->shade0 + i] = _stamp << 17 | e;
     return e;
@@ -286,9 +342,6 @@ _level(uint32_t light)
     return cv_level[light > 1024 ? 1024 : light];
 }
 
-/* The SH-2's divider works while the CPU gets on: start it, and collect 39 cycles later. */
-#define DIVU_DVSR (*(volatile int32_t *)0xFFFFFF00)
-#define DIVU_DVDNT (*(volatile int32_t *)0xFFFFFF04)
 
 static inline __always_inline void
 _vert_finish(vert_t *v)
@@ -365,8 +418,8 @@ _choose(void)
         if (d2 > some * some && _stamp > 4) fresh = _stamp - ((_stamp + w) & 3);
         /* near ones are split, which is most of the work */
         const int32_t near = vz - r;
-        if (near < _split_z[_detail][0]) cost = 8;
-        else if (near < _split_z[_detail][1]) cost = 5;
+        if (near < _split_z[_fine][0]) cost = 8;
+        else if (near < _split_z[_fine][1]) cost = 5;
 #endif
         _seen[n++] = (seen_t){ (uint8_t)b, (uint8_t)(w & 31), (uint8_t)dark, 0, fresh };
         _cost[n - 1] = (uint16_t)(cost * c->qn);
@@ -460,18 +513,21 @@ _split(half_t *h, const chunk_t *ch, uint32_t q, const vert_t *V, const uint8_t 
     const uint16_t * const k = &ch->corner[q * 4];
     static const from_t none = { { 0, 0, 0 }, { 0, 0, 0 } };
     vec_t cn[4];
-    int32_t cb[4];
+    int32_t cb[4], cs[4] = { 256, 256, 256, 256 };
+    bool shadow = false;
     for (uint32_t i = 0; i < 4; i++) {
         const int16_t *w = &ch->snrm[k[i] * 3];
         _to_view(&cn[i], w, &none);
         cb[i] = (int32_t)_bounce(&ch->snear[k[i] * 4]);
+        if (_shadows) { const int16_t * const c = &ch->spos[k[i] * 3]; cs[i] = (int32_t)_lit_at(&h->reach, &_light, c[0] + ch->ix->org[0], c[2] + ch->ix->org[2]); shadow |= cs[i] < 256; }
     }
     for (int32_t v = 0; v <= n; v++)
         for (int32_t u = 0; u <= n; u++) {
             const int32_t wa = (n - u) * (n - v), wb = u * (n - v), wc = u * v, wd = (n - u) * v;
             #define MIX(f) ((cn[0].f * wa + cn[1].f * wb + cn[2].f * wc + cn[3].f * wd) >> (2 * sh))
             const vert_t * const o = &g[v][u];
-            const uint32_t e = _arrow(MIX(x), MIX(y), MIX(z), _light_cam.x - o->x, _light_cam.y - o->y, _light_cam.z - o->z);
+            uint32_t e = _arrow(MIX(x), MIX(y), MIX(z), _light_cam.x - o->x, _light_cam.y - o->y, _light_cam.z - o->z);
+            if (shadow) e = (e > 32767 ? 32767 : e) * (uint32_t)((cs[0] * wa + cs[1] * wb + cs[2] * wc + cs[3] * wd) >> (2 * sh)) >> 8;
             lg[v][u] = _level(e + ((uint32_t)(cb[0] * wa + cb[1] * wb + cb[2] * wc + cb[3] * wd) >> (2 * sh)));
         }
     const uint16_t *tb = &cv_tex_base[ch->face[q].mat * 12 + sh * 5];
@@ -507,7 +563,8 @@ _build(uint32_t odd)
     for (uint32_t b = 0; b < NBUCKETS; b++) h->head[b] = NO_CMD;
     h->next = ARMS_END + odd * BLOCK;
     h->quads = h->dark = 0;
-    const int32_t z4 = _split_z[_detail][0], z2 = _split_z[_detail][1];
+    h->reach.stamp++;
+    const int32_t z4 = _split_z[_fine][0], z2 = _split_z[_fine][1];
 
     const chunk_t *had = NULL;                          /* a chunk's cells come together */
     vec_t cam = { 0, 0, 0 }, light = cam;
@@ -562,6 +619,8 @@ _build(uint32_t odd)
     }
 }
 
+static void _hint_draw(void);
+
 /* ------------------------------------------------------------------ two CPUs */
 
 /* Handing memory over. The compiler can't see the other CPU: without SETTLE it may keep a shared value in a register
@@ -577,7 +636,7 @@ _build(uint32_t odd)
 /* The bounce, for the slave: the arrow's light on every patch, then a gathering, a cell at a time so no slice is long.
  * Cells near the flame go every time round; further ones every fourth, and past 20 m every sixteenth. */
 static void
-_bounce_slice(const vec_t *light)
+_bounce_slice(const vec_t *light, reach_t *lit)
 {
     static uint32_t b = 0, cell = 0, phase = 0, pass = 0;
     for (uint32_t tries = 0; tries < 24; tries++) {
@@ -594,14 +653,23 @@ _bounce_slice(const vec_t *light)
         const int32_t x = (l.x - c->x) >> 4, y = (l.y - c->y) >> 4, z = (l.z - c->z) >> 4, reach = (10 * 1024 + c->r) >> 4;
         if (x * x + y * y + z * z > reach * reach && ((pass + cell) & (x * x + y * y + z * z > 1280 * 1280 ? 15 : 3))) { cell++; continue; }
         const uint32_t end = c->q0 + c->qn;
+        static uint32_t part = 0;
         if (phase == 0) {
-            const int16_t *p = &h->cen[c->q0 * 3], *n = &h->nrm[c->q0 * 3];
-            for (uint32_t q = c->q0; q < end; q++, p += 3, n += 3) {
-                const uint32_t e = _arrow(n[0], n[1], n[2], l.x - p[0], l.y - p[1], l.z - p[2]) + (uint32_t)_indirect[h->patch0 + q];
+            if (part >= c->qn) part = 0;
+            const uint32_t from = c->q0 + part, to = _shadows && from + 20 < end ? from + 10 : end;
+            const int16_t *p = &h->cen[from * 3], *n = &h->nrm[from * 3];
+            for (uint32_t q = from; q < to; q++, p += 3, n += 3) {
+                uint32_t e = _arrow(n[0], n[1], n[2], l.x - p[0], l.y - p[1], l.z - p[2]);
+                if (e > 32767) e = 32767;
+                if (_shadows && e > FAINT) e = e * _lit_at(lit, light, p[0] + h->ix->org[0], p[2] + h->ix->org[2]) >> 8;
+                e += (uint32_t)_indirect[h->patch0 + q];
                 _out[h->patch0 + q] = (int16_t)(e > 32767 ? 32767 : e);
             }
+            part += 20;
+            if (to < end) return;
+            part = 0;
         } else {
-            static uint32_t part = 0, most = 0;
+            static uint32_t most = 0;
             const uint32_t from = c->q0 + part, to = from + 10 < end ? from + 10 : end;
             const uint16_t *lp = &h->lpatch[h->lstart[from]];
             const int16_t *lw = &h->lweight[h->lstart[from]];
@@ -642,6 +710,7 @@ static void
 _slave_entry(void)
 {
     vec_t light = { 0, 0, 0 };
+    static reach_t reach;                       /* its own: the light it's working from is a frame behind */
     cpu_frt_init(CPU_FRT_CLOCK_DIV_128);
     _slave_up = 1;
     while (true) {
@@ -650,6 +719,7 @@ _slave_entry(void)
             FRESH();                    /* what the master wrote since */
             const uint16_t t = cpu_frt_count_get();
             light = _light;
+            reach.stamp++;
             _slave_chunks();
 #ifndef ONE_CPU
             _build(1);
@@ -657,7 +727,7 @@ _slave_entry(void)
             _t_slave = (uint16_t)(cpu_frt_count_get() - t);
             SETTLE();
             _gone = job;
-        } else _bounce_slice(&light);
+        } else _bounce_slice(&light, &reach);
     }
 }
 
@@ -704,15 +774,142 @@ _overlay(uint16_t pmod, const int16_t *xy, uint32_t t0, uint32_t t1)
     return i;
 }
 
+#define C(r, g, b) (0x8000U | (b) << 10 | (g) << 5 | (r))
+
+/* The flame: puffs of it, left behind in the cave where they were made, rising and shrinking. So it stands up when
+ * you're still, leans and streams when you move, and is a streak behind an arrow. Every puff is drawn three times,
+ * smaller each time: all the orange, then all the yellow over that, then all the white. */
+#define PUFFS 8
+#define SPARKS 10
+typedef struct { vec_t p; int32_t dx, dz; } puff_t;
+static puff_t _puff[PUFFS];             /* newest first */
+static uint32_t _npuff;
+static struct { vec_t p, v; int32_t left; } _spark[SPARKS];
+static uint32_t _dice = 1;
+static uint16_t _w_sprite, _w_disc, _w_line, _lut_disc, _tex_disc;
+
+static int32_t
+_rand(int32_t most)                     /* -most to most */
+{
+    _dice = _dice * 1103515245 + 12345;
+    return (int32_t)(((_dice >> 16 & 1023) * (uint32_t)(2 * most + 1)) >> 10) - most;
+}
+
+/* `at`: the arrow's head. held: the flame mostly comes along with it, or walking would put it in your face. */
+static void
+_flame_move(vec_t at, bool held, int32_t dt)
+{
+    static vec_t was;
+    const int32_t with = held ? 190 : 90;
+    const int32_t x = (at.x - was.x) * with >> 8, y = (at.y - was.y) * with >> 8, z = (at.z - was.z) * with >> 8;
+    const int32_t jump = (at.x - was.x < 0 ? was.x - at.x : at.x - was.x) + (at.z - was.z < 0 ? was.z - at.z : at.z - was.z);
+    was = at;
+    if (jump > 3000) _npuff = 0;                                /* it's a new one */
+    if (dt) {
+        if (_npuff < PUFFS) _npuff++;
+        for (uint32_t i = _npuff - 1; i > 0; i--) {
+            _puff[i] = _puff[i - 1];
+            puff_t * const u = &_puff[i];
+            u->p.x += x + u->dx; u->p.y += y + 12 * dt; u->p.z += z + u->dz;
+        }
+        static int32_t lean[2];                                 /* it wanders, all together, and each puff a little on its own */
+        for (uint32_t i = 0; i < 2; i++) lean[i] = (lean[i] * 7 >> 3) + _rand(12);
+        _puff[0] = (puff_t){ at, (lean[0] >> 3) + _rand(1), (lean[1] >> 3) + _rand(1) };
+        for (uint32_t i = 0; i < SPARKS; i++) {
+            if (_spark[i].left <= 0) continue;
+            _spark[i].left -= dt;
+            _spark[i].p.x += _spark[i].v.x * dt; _spark[i].p.y += _spark[i].v.y * dt; _spark[i].p.z += _spark[i].v.z * dt;
+            _spark[i].v.y -= 3 * dt;
+        }
+    }
+}
+
+/* it's hit something: bits of it fly back */
+static void
+_flame_burst(void)
+{
+    for (uint32_t i = 0; i < SPARKS; i++) {
+        _spark[i].p = _light;
+        _spark[i].v = (vec_t){ _rand(40) - _vel.x / 12, _rand(36) + 24 - _vel.y / 12, _rand(40) - _vel.z / 12 };
+        _spark[i].left = 15 + _rand(8);
+    }
+}
+
+static void
+_disc(int32_t x, int32_t y, int32_t r, uint32_t colour)
+{
+    const int16_t v[8] = { (int16_t)(x - r), (int16_t)(y - r), (int16_t)(x + r), (int16_t)(y - r), (int16_t)(x + r), (int16_t)(y + r), (int16_t)(x - r), (int16_t)(y + r) };
+    vdp1_cmdt_t * const m = &_cmdts[_overlay(_w_disc, v, colour << 16 | colour, colour << 16 | colour)];
+    m->cmd_ctrl = _w_sprite;
+    m->cmd_colr = _lut_disc;
+    m->cmd_srca = _tex_disc;
+    m->cmd_size = 16 >> 3 << 8 | 16;
+}
+
+static void
+_flame_draw(void)
+{
+    static const uint8_t size[PUFFS] = { 196, 240, 244, 220, 184, 142, 98, 52 };       /* of 41 thousandths of a metre */
+    static const uint16_t colour[3][PUFFS] = {
+        { C(31, 15, 2), C(31, 15, 2), C(31, 14, 2), C(31, 13, 1), C(31, 12, 1), C(30, 11, 1), C(28, 9, 0), C(25, 7, 0) },
+        { C(31, 27, 10), C(31, 27, 10), C(31, 27, 9), C(31, 25, 7), C(31, 24, 6), C(31, 22, 4), C(31, 19, 3), 0 },
+        { C(31, 31, 28), C(31, 31, 28), C(31, 31, 27), C(31, 31, 25), C(31, 31, 22), C(31, 30, 18), 0, 0 } };
+    static const uint8_t part[3] = { 255, 208, 164 };
+    struct { int32_t x, y, r; } o[PUFFS];
+    uint32_t n = 0;
+    const uint32_t big = (_bright > 280 ? 280 : _bright) + 40;
+    for (; n < _npuff; n++) {
+        const vec_t * const p = &_puff[n].p;
+        const int32_t x = p->x - _cam.x, y = p->y - _cam.y, z = p->z - _cam.z;
+        vert_t v = { .x = _seen_as(0, x, y, z), .y = _seen_as(1, x, y, z), .z = _seen_as(2, x, y, z) };
+        if (v.z < NEAR_Z + 60) break;
+        _vert_finish(&v);
+        const int32_t r = (int32_t)((42 * FOCAL_X * 4 / v.z) * ((size[n] * big) >> 8) >> 8);      /* Q2 pixels */
+        o[n].x = v.sx; o[n].y = v.sy; o[n].r = r > 160 ? 160 : r;
+    }
+    for (uint32_t k = 0; k < 3; k++)
+        for (uint32_t i = n; i-- > 0; ) {
+            const uint32_t c = colour[k][i];
+            if (!c) continue;
+            int32_t r = (o[i].r * part[k] >> 8) + 2;
+            r >>= 2;
+            if (r < 1) { if (i > 0 || k == 1) continue; r = 1; }
+            if (i + 1 < n && colour[k][i + 1]) {                /* joined to the one before, if it's been left behind */
+                const int32_t dx = o[i + 1].x - o[i].x, dy = o[i + 1].y - o[i].y, ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy, l = ax > ay ? ax + ay / 2 : ay + ax / 2;
+                if (l > r / 3 + 1) {
+                    const int32_t q = (o[i + 1].r * part[k] >> 10);
+                    const int16_t v[8] = { (int16_t)(o[i].x - dy * r / l), (int16_t)(o[i].y + dx * r / l), (int16_t)(o[i].x + dy * r / l), (int16_t)(o[i].y - dx * r / l),
+                                           (int16_t)(o[i + 1].x + dy * q / l), (int16_t)(o[i + 1].y - dx * q / l), (int16_t)(o[i + 1].x - dy * q / l), (int16_t)(o[i + 1].y + dx * q / l) };
+                    _overlay(_w_shade, v, c << 16 | c, (uint32_t)colour[k][i + 1] << 16 | colour[k][i + 1]);
+                }
+            }
+            _disc(o[i].x, o[i].y, r, c);
+        }
+}
+
+static void
+_sparks_draw(void)
+{
+    for (uint32_t i = 0; i < SPARKS; i++) {
+        if (_spark[i].left <= 0) continue;
+        const int32_t x = _spark[i].p.x - _cam.x, y = _spark[i].p.y - _cam.y, z = _spark[i].p.z - _cam.z;
+        vert_t v = { .x = _seen_as(0, x, y, z), .y = _seen_as(1, x, y, z), .z = _seen_as(2, x, y, z) };
+        if (v.z < NEAR_Z) continue;
+        _vert_finish(&v);
+        _disc(v.sx, v.sy, v.z < 3072 ? 2 : 1, _spark[i].left > 11 ? C(31, 28, 14) : _spark[i].left > 5 ? C(31, 16, 3) : C(20, 6, 0));
+    }
+}
+
 static void
 _arms(void)
 {
-    #define C(r, g, b) (0x8000U | (b) << 10 | (g) << 5 | (r))
     _narms = FIRST;
-    if (_bright > 0 && _light_cam.z >= NEAR_Z) {
+    /* behind a pillar, or round a bend? The flame's drawn last, so it has to be asked */
+    const bool seen = !_shadows || cv_clear(&_world, _world.here, _cam, _light) > 60;
+    if (seen && _light_cam.z >= NEAR_Z) {
         vert_t f = { .x = _light_cam.x, .y = _light_cam.y, .z = _light_cam.z };
         _vert_finish(&f);
-        if (!_arm.held) {                                       /* the arrow behind it, in flight */
+        if (_bright > 0 && !_arm.held) {                        /* the arrow behind it, in flight */
             const int32_t bx = _vel.x * 686 / _speed, by = _vel.y * 686 / _speed, bz = _vel.z * 686 / _speed;
             vert_t e = { .x = f.x - _seen_as(0, bx, by, bz), .y = f.y - _seen_as(1, bx, by, bz), .z = f.z - _seen_as(2, bx, by, bz) };
             if (e.z < NEAR_Z) {
@@ -724,22 +921,9 @@ _arms(void)
             const int16_t v[8] = { f.sx, f.sy, f.sx, f.sy, (int16_t)(e.sx + w), e.sy, (int16_t)(e.sx - w), e.sy };
             _overlay(_w_shade, v, C(26, 14, 5) << 16 | C(26, 14, 5), C(9, 4, 1) << 16 | C(9, 4, 1));
         }
-        int32_t far = f.z;
-        if (_arm.held) {                                        /* the light's drawn in when you're up against rock: the flame isn't */
-            const int32_t z = ar_pose[_arm.a].flame[2];
-            far = z + ((ar_pose[_arm.b].flame[2] - z) * _arm.part >> 8);
-            if (far < NEAR_Z) far = NEAR_Z;
-        }
-        int32_t s = (12 * 1024) / far;
-        s = s * (int32_t)(_bright + 128) / 384;
-        if (s < 2) s = 2;
-        if (s > 24) s = 24;
-        for (uint32_t k = 0; k < 2; k++, s = (s + 1) / 2) {
-            const int16_t v[8] = { f.sx, (int16_t)(f.sy - 2 * s), (int16_t)(f.sx + s), f.sy, f.sx, (int16_t)(f.sy + s), (int16_t)(f.sx - s), f.sy };
-            if (k == 0) _overlay(_w_shade, v, C(20, 5, 0) << 16 | C(31, 14, 2), C(31, 18, 4) << 16 | C(31, 14, 2));
-            else _overlay(_w_shade, v, C(31, 20, 6) << 16 | C(31, 28, 14), C(31, 31, 26) << 16 | C(31, 28, 14));
-        }
+        _sparks_draw();
     }
+    if (seen && _bright > 0) _flame_draw();
 
     /* how bright: with the flame, and once it's shot, with how far off it is. They go as black as the cave does. */
     uint32_t bright = _as_seen(_bright);
@@ -791,6 +975,7 @@ _do_job(void)
     _build(0);
 #ifndef NO_HANDS
     _arms();
+    _hint_draw();
 #endif
 #ifdef ONE_CPU
     _build(1);
@@ -847,6 +1032,8 @@ _colours_set(bool blue)
     *(volatile uint16_t *)VDP2_VRAM_ADDR(3, 0x01FFFE) = black;
 }
 
+#define TEX_DISC ((CV_TEX_BYTES + 31) & ~31)            /* after the rock: a disc, then the map's prompt */
+
 static void
 _video_init(void)
 {
@@ -855,7 +1042,7 @@ _video_init(void)
 
     /* draw only once a list has fully arrived (see saturn/boot) */
     vdp1_sync_interval_set(-1);
-    vdp1_vram_partitions_set(MAX_CMDS + 8, (CV_TEX_BYTES + 31) & ~31, MAX_CMDS + 4, 1);
+    vdp1_vram_partitions_set(MAX_CMDS + 8, TEX_DISC + 128 + 512, MAX_CMDS + 4, 4);
     vdp1_vram_partitions_get(&_vram);
     memcpy((void *)_vram.texture_base, cv_tex, CV_TEX_BYTES);
     _tex0 = (uint16_t)(((uintptr_t)_vram.texture_base >> 3) & 0xFFFF);
@@ -865,6 +1052,26 @@ _video_init(void)
     _grd0 = (uint16_t)((((uintptr_t)&_vram.gouraud_base[4]) >> 3) & 0xFFFF);
     volatile uint16_t * const lut = (volatile uint16_t *)_vram.clut_base;
     for (uint32_t i = 0; i < 32; i++) lut[i] = (uint16_t)(CRAM_ROCK + i * 32 + 16);
+    for (uint32_t i = 32; i < 48; i++) lut[i] = C(16, 16, 16);                          /* gouraud makes it any colour */
+    _lut_disc = (uint16_t)(_lut0 + 8);
+    volatile uint16_t * const disc = (volatile uint16_t *)((uintptr_t)_vram.texture_base + TEX_DISC);
+    for (int32_t y = 0; y < 16; y++)
+        for (int32_t w = 0; w < 4; w++) {
+            uint32_t v = 0;
+            for (int32_t x = w * 4; x < w * 4 + 4; x++) v = v << 4 | ((2 * x - 15) * (2 * x - 15) + (2 * y - 15) * (2 * y - 15) < 250);
+            disc[y * 4 + w] = (uint16_t)v;
+        }
+    _tex_disc = (uint16_t)(_tex0 + (TEX_DISC >> 3));
+    /* the prompt: "A" in a ring, then "MAP", 64 x 16 */
+    static const char * const font[4] = { ".###.#...##...#######...##...#", "#...###.###.#.##...##...##...#", ".###.#...##...#######...##...#", "####.#...##...#####.#....#...." };
+    volatile uint16_t * const hint = disc + 64;
+    for (uint32_t i = 0; i < 256; i++) hint[i] = 0;
+    #define DOT(x, y) hint[(y) * 16 + ((x) >> 2)] = (uint16_t)(hint[(y) * 16 + ((x) >> 2)] | 1 << (12 - 4 * ((x) & 3)))
+    for (int32_t y = 0; y < 16; y++)
+        for (int32_t x = 0; x < 16; x++) { const int32_t d = (2 * x - 15) * (2 * x - 15) + (2 * y - 15) * (2 * y - 15); if (d < 240 && d > 160) DOT(x, y); }
+    for (int32_t k = 0; k < 4; k++)
+        for (int32_t y = 0; y < 6; y++)
+            for (int32_t x = 0; x < 5; x++) if (font[k][y * 5 + x] == '#') DOT((k ? 15 + k * 8 : 5) + x, y + 5);
 
     vdp2_sync();                    /* sends the registers; after this only the text needs it */
     vdp2_sync_wait();
@@ -907,6 +1114,112 @@ _video_init(void)
     static const vdp1_cmdt_draw_mode_t shade = { .cc_mode = 4 };
     vdp1_cmdt_draw_mode_set(&t, shade);
     _w_shade = t.cmd_pmod;
+    static const vdp1_cmdt_draw_mode_t disc_mode = { .cc_mode = 4, .color_mode = VDP1_CMDT_CM_CLUT_16, .end_code_disable = 1 };
+    memset(&t, 0, sizeof(t));
+    vdp1_cmdt_distorted_sprite_set(&t);
+    vdp1_cmdt_draw_mode_set(&t, disc_mode);
+    vdp1_cmdt_link_type_set(&t, VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
+    _w_sprite = t.cmd_ctrl;
+    _w_disc = t.cmd_pmod;
+    memset(&t, 0, sizeof(t));
+    vdp1_cmdt_line_set(&t);
+    vdp1_cmdt_link_type_set(&t, VDP1_CMDT_LINK_TYPE_JUMP_ASSIGN);
+    _w_line = t.cmd_ctrl;
+}
+
+/* ------------------------------------------------------------------ the map */
+
+/* The outline of the floor, drawn as it's been lit: a piece goes on once the flame, in the bow or in the air, has had a
+ * clear line to it. A few are tried each frame. */
+#define MAP_REACH (11 * 64)
+static uint8_t _mapped[MAP_LINES];
+static uint32_t _nmapped;
+
+static uint32_t                         /* how many are new */
+_map_light(uint32_t rays)
+{
+    static uint32_t at = 0;
+    const int32_t x = _light.x >> 4, y = _light.y >> 4, z = _light.z >> 4;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < 48 && rays > 0; i++) {
+        if (++at >= MAP_LINES) at = 0;
+        if (_mapped[at]) continue;
+        const map_line_t * const m = &map_line[at];
+        const int32_t dx = m->x - x, dz = m->z - z, dy = m->y - y;
+        if (dx > MAP_REACH || dx < -MAP_REACH || dz > MAP_REACH || dz < -MAP_REACH || dx * dx + dy * dy + dz * dz > MAP_REACH * MAP_REACH) continue;
+        rays--;
+        if (cv_clear(&_world, _world.here, (vec_t){ m->x << 4, m->y << 4, m->z << 4 }, _light) < 128) continue;
+        _mapped[at] = 1;
+        n++;
+    }
+    _nmapped += n;
+    return n;
+}
+
+/* North up, as big as fits all that's been found, up to 7 pixels a metre; (mx, mz) is how far it's been slid (64ths of a
+ * metre). Ground higher than you is paler, lower is redder. */
+static void
+_map_draw(int32_t mx, int32_t mz, vec_t you, int32_t yaw, uint32_t tick)
+{
+    uint32_t n = FIRST;
+    int32_t x0 = you.x >> 4, x1 = x0, z0 = you.z >> 4, z1 = z0;
+    for (uint32_t i = 0; i < MAP_LINES; i++) {
+        if (!_mapped[i]) continue;
+        const map_line_t * const m = &map_line[i];
+        if (m->x0 < x0) x0 = m->x0;
+        if (m->x0 > x1) x1 = m->x0;
+        if (m->z0 < z0) z0 = m->z0;
+        if (m->z0 > z1) z1 = m->z0;
+    }
+    const int32_t x = (x0 + x1) / 2 + mx, z = (z0 + z1) / 2 + mz;
+    int32_t scale = 280 * 4096 / (x1 - x0 + 64);                /* Q12 pixels a 64th */
+    const int32_t tall = 187 * 4096 / (z1 - z0 + 64);           /* and pixels are taller than wide */
+    if (tall < scale) scale = tall;
+    if (scale > 448) scale = 448;
+    if (scale < 128) scale = 128;
+    const int32_t down = scale * 15 >> 4;
+    #define MX(a) (CX + (((a) - x) * scale >> 12))
+    #define MY(a) (CY - (((a) - z) * down >> 12))
+    #define LINE(xa, ya, xb, yb, c) do { vdp1_cmdt_t * const o = &_cmdts[n++]; o->cmd_ctrl = _w_line; o->cmd_pmod = _w_flat; o->cmd_colr = (c); \
+        o->cmd_xa = (int16_t)(xa); o->cmd_ya = (int16_t)(ya); o->cmd_xb = (int16_t)(xb); o->cmd_yb = (int16_t)(yb); o->cmd_link = (uint16_t)(n << 2); } while (0)
+    for (uint32_t i = 0; i < MAP_LINES; i++) {
+        if (!_mapped[i]) continue;
+        const map_line_t * const m = &map_line[i];
+        const int32_t xa = MX(m->x0), ya = MY(m->z0), xb = MX(m->x1), yb = MY(m->z1);
+        if ((xa < 0 && xb < 0) || (xa > 319 && xb > 319) || (ya < 0 && yb < 0) || (ya > 223 && yb > 223)) continue;
+        int32_t h = ((m->y - (you.y >> 4)) >> 6) + 8;           /* metres above or below you */
+        h = h < 0 ? 0 : h > 15 ? 15 : h;
+        const int32_t pale = h > 8 ? (h - 8) * 2 : 0, deep = h < 8 ? 8 - h : 0;
+        LINE(xa, ya, xb, yb, m->drop ? C(10, 17, 31) : C(31 - deep, 19 + pale / 2 - deep * 2, 7 + pale));
+    }
+    const int32_t px = MX(you.x >> 4), py = MY(you.z >> 4), s = _sin(yaw), c = _cos(yaw);
+    #define AT_X(r, f) (px + (((r) * c + (f) * s) >> 14))
+    #define AT_Y(r, f) (py - (((f) * c - (r) * s) >> 14))
+    const uint16_t w = tick & 16 ? C(31, 31, 28) : C(31, 24, 10);
+    LINE(AT_X(0, 7), AT_Y(0, 7), AT_X(4, -5), AT_Y(4, -5), w);
+    LINE(AT_X(4, -5), AT_Y(4, -5), AT_X(0, -2), AT_Y(0, -2), w);
+    LINE(AT_X(0, -2), AT_Y(0, -2), AT_X(-4, -5), AT_Y(-4, -5), w);
+    LINE(AT_X(-4, -5), AT_Y(-4, -5), AT_X(0, 7), AT_Y(0, 7), w);
+    _cmdts[FIRST - 1].cmd_link = FIRST << 2;
+    memset(&_cmdts[n], 0, sizeof(vdp1_cmdt_t));
+    vdp1_cmdt_end_set(&_cmdts[n++]);
+    _ncmd = n;
+    _list.count = (uint16_t)n;
+}
+
+/* (A) MAP, bottom right, over everything */
+static uint32_t _hint;                  /* how bright, of 31 */
+static void
+_hint_draw(void)
+{
+    if (!_hint || _narms >= ARMS_END) return;
+    const uint32_t c = C(_hint, _hint * 26 >> 5, _hint * 16 >> 5);
+    static const int16_t v[8] = { 240, 196, 303, 196, 303, 211, 240, 211 };
+    vdp1_cmdt_t * const m = &_cmdts[_overlay(_w_disc, v, c << 16 | c, c << 16 | c)];
+    m->cmd_ctrl = _w_sprite;
+    m->cmd_colr = _lut_disc;
+    m->cmd_srca = (uint16_t)(_tex_disc + 16);
+    m->cmd_size = 64 >> 3 << 8 | 16;
 }
 
 /* ------------------------------------------------------------------ the arrow */
@@ -936,11 +1249,11 @@ typedef struct { uint16_t walk, back, left, right, up, down, turn_l, turn_r, dra
 #define SCHEMES 3
 static const scheme_t _scheme[SCHEMES] = {
     { D(Z), D(B), D(Y), D(C), D(DOWN), D(UP), D(LEFT), D(RIGHT), D(R), D(L),
-      "   D-pad   look (up is down)\n   Z B     walk forward, back\n   Y C     step left, right\n   R       draw, let go to shoot\n   L       roll to face behind\n", "MODERN" },
+      "   D-pad   look (up is down)\n   Z B     walk forward, back\n   Y C     step left, right\n   R       draw, let go to shoot\n   L       roll to face behind\n   A       map\n", "MODERN" },
     { D(Z), D(B), D(Y), D(C), D(UP), D(DOWN), D(LEFT), D(RIGHT), D(R), D(L),
-      "   D-pad   look (up is up)\n   Z B     walk forward, back\n   Y C     step left, right\n   R       draw, let go to shoot\n   L       roll to face behind\n", "DECAFFEINATED" },
+      "   D-pad   look (up is up)\n   Z B     walk forward, back\n   Y C     step left, right\n   R       draw, let go to shoot\n   L       roll to face behind\n   A       map\n", "DECAFFEINATED" },
     { D(UP), D(DOWN), D(L), D(R), 0, 0, D(LEFT), D(RIGHT), D(C), D(B),
-      "   D-pad   walk and turn\n   L R     step left, right\n   C       draw, let go to shoot\n   B       roll to face behind\n", "RETRO" }
+      "   D-pad   walk and turn\n   L R     step left, right\n   C       draw, let go to shoot\n   B       roll to face behind\n   A       map\n", "RETRO" }
 };
 
 static void
@@ -1096,6 +1409,9 @@ main(void)
     uint16_t was = 0;
     bool hud = true, table = false, paused = false;
     uint32_t item = 0, scheme = 0;
+    uint32_t quiet = 0, walked = 0;                     /* since anything new was lit; since the start */
+    bool mapping = false, opened = false;
+    int32_t map_x = 0, map_z = 0;
 #ifdef RETRO
     scheme = 2;
 #endif
@@ -1157,12 +1473,27 @@ main(void)
                 dbgio_printf("\x1b[H\x1b[2J"); dbgio_flush(); vdp2_sync();
             } else _menu_show(item, scheme, hud, blue);
         }
-        if (paused) dt = 0;
+        if ((hit & D(A)) && !paused && !table && sv < 0) {
+            mapping = !mapping;
+            drawing = -1;
+            opened = true;
+            quiet = 0;
+            map_x = map_z = 0;
+            dbgio_printf("\x1b[H\x1b[2J"); dbgio_flush(); vdp2_sync();
+        }
+        if (mapping) {
+            if (paused) mapping = false;
+            if (b & D(LEFT)) map_x -= 24 * dt;
+            if (b & D(RIGHT)) map_x += 24 * dt;
+            if (b & D(UP)) map_z += 24 * dt;
+            if (b & D(DOWN)) map_z -= 24 * dt;
+        }
+        if (paused || mapping) dt = 0;
 
         const scheme_t * const k = &_scheme[scheme];
         int32_t fwd = 0, side = 0;                              /* 3 m/s, and 2.4 sideways */
         bool shoot = false;
-        if (!paused) {
+        if (!paused && !mapping) {
             if (b & k->walk) fwd += 51;
             if (b & k->back) fwd -= 40;
             if (b & k->left) side -= 40;
@@ -1323,7 +1654,7 @@ main(void)
             since += dt;
             for (int32_t i = 0; i < dt * 2 && state == FLYING; i++) {
                 const vec_t n = { _light.x + _vel.x / 2, _light.y + _vel.y / 2, _light.z + _vel.z / 2 };
-                if (cv_dist(&_world, n) < 80) { state = OUT; fade = 256; } else _light = n;
+                if (cv_dist(&_world, n) < 80) { state = OUT; fade = 256; _flame_burst(); } else _light = n;
             }
             static int32_t fall = 0;
             fall += dt;
@@ -1333,8 +1664,8 @@ main(void)
             fade -= 24 * dt;
             if (fade < 0) fade = 0;
             if (fade == 0 && since >= AR_READY) { since = 0; state = LIGHTING; }
-        } else if (state == LIGHTING) {                         /* a flash off the flint, it dips, then it catches */
-            static const int16_t catch[10] = { 384, 150, 110, 130, 150, 170, 190, 215, 240, 256 };
+        } else if (state == LIGHTING) {                         /* it comes up over four frames or so, a little too bright, and settles */
+            static const int16_t catch[10] = { 40, 90, 110, 165, 225, 270, 290, 280, 265, 256 };
             if (after >= 0) fade = since * 10 < 256 ? since * 10 : 256;         /* in a roll it just catches */
             else fade = catch[since < 18 ? since / 2 : 9];
             since += (dt * 3 + 1) / 2;
@@ -1349,17 +1680,40 @@ main(void)
 #ifdef HOLD_LIGHT        /* a flying arrow, stopped */
         _light = (vec_t){ _cam.x + ((s * (HOLD_LIGHT * 1024 / 16)) >> 10), _cam.y, _cam.z + ((c * (HOLD_LIGHT * 1024 / 16)) >> 10) };
 #endif
+        _shadows = state == FLYING || state == OUT;
+#ifdef HOLD_LIGHT
+        _shadows = true;
+#endif
+#ifdef NO_SHADOWS
+        _shadows = false;
+#endif
+        _fine = _shadows && _detail > 0 ? _detail - 1 : _detail;
+        _flame_move(_shadows ? _light : lit, !_shadows, dt);
+        if (_bright > 60 && dt) {
+            /* lost, maybe: a minute with nothing new lit. Or new here, and hasn't found it: once there's something to see */
+            if (_map_light(3)) quiet = 0; else quiet += (uint32_t)dt;
+            walked += (uint32_t)dt;
+            const bool show = !opened ? walked > 60 * 12 : quiet > 60 * 60 && quiet < 60 * 75;
+            if (show && _hint < 31) _hint++;
+            if (!show && _hint > 0) _hint--;
+        }
         const vec_t to = { _light.x - _cam.x, _light.y - _cam.y, _light.z - _cam.z };
         _light_cam = (vec_t){ _seen_as(0, to.x, to.y, to.z), _seen_as(1, to.x, to.y, to.z), _seen_as(2, to.x, to.y, to.z) };
 
-        const uint32_t missing = _choose();
-        if (missing) missing_frames++;
-        if (missing > most_missing) most_missing = missing;
-        _stamp = _stamp % 32767 + 1;
-        const uint16_t f1 = cpu_frt_count_get();
-        t_wait += _do_job();
-        quads = _half[0].quads + _half[1].quads;
-        _finish();
+        uint16_t f1;
+        if (mapping) {
+            f1 = cpu_frt_count_get();
+            _map_draw(map_x, map_z, me.p, yaw, now);
+        } else {
+            const uint32_t missing = _choose();
+            if (missing) missing_frames++;
+            if (missing > most_missing) most_missing = missing;
+            _stamp = _stamp % 32767 + 1;
+            f1 = cpu_frt_count_get();
+            t_wait += _do_job();
+            quads = _half[0].quads + _half[1].quads;
+            _finish();
+        }
         const uint16_t f2 = cpu_frt_count_get();
         t_move += (uint16_t)(f1 - f0);
         t_build += (uint16_t)(f2 - f1);
@@ -1418,7 +1772,7 @@ main(void)
             /* tenths of a millisecond a frame: 1 tick = 4.77 us */
             #define MS10(t) ((t) * 477 / (frames * 10000))
             const uint32_t wt = MS10(t_wait), l = MS10(t_move), bu = MS10(t_build), v = MS10(t_vdp1);
-            if (hud && !table && !paused) {
+            if (hud && !table && !paused && !mapping) {
                 dbgio_printf("\x1b[H\x1b[2J%lu fps  %lu quads  detail %lu\n"
                              "draw %lu.%lu ms  cpu %lu.%lu (wait %lu.%lu)\n"
                              "bounce %lu/s  cells %lu  black=%s\n"

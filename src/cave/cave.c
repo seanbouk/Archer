@@ -36,6 +36,51 @@ cv_dist(const cv_world *w, vec_t p)
     return ROCK;
 }
 
+/* Steps along by how far the nearest rock is, so it's quick in the open. The nearest point of the field will do until
+ * something's close. */
+uint32_t
+cv_clear(const cv_world *w, uint32_t at, vec_t a, vec_t b)
+{
+    const int32_t dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+    int32_t l = dx < 0 ? -dx : dx, m = dy < 0 ? -dy : dy, n = dz < 0 ? -dz : dz, s;
+    if (l < m) { s = l; l = m; m = s; }
+    if (l < n) { s = l; l = n; n = s; }
+    const int32_t len = l + ((m + n) * 5 >> 4);             /* near enough */
+    if (len < 500 || len > 32767) return len < 500 ? 256 : 0;
+    const int32_t per = (65536 << 6) / len, end = 65536 - ((400 * per) >> 6);
+    const cv_loaded *g = &w->at[at];
+    int32_t ox = 0, oy = 0, oz = 0, nz = 0, nyz = 0, clear = 256;
+    uint32_t sx = 0, sy = 0, sz = 0;
+    const int8_t *f = 0;
+    for (int32_t t = 0; t < end; ) {
+        int32_t x = a.x + ((dx * (t >> 1)) >> 15), y = a.y + ((dy * (t >> 1)) >> 15), z = a.z + ((dz * (t >> 1)) >> 15);
+        if ((uint32_t)(x - ox) >= sx || (uint32_t)(y - oy) >= sy || (uint32_t)(z - oz) >= sz) {     /* into another chunk's field */
+            const vec_t p = { x, y, z };
+            int32_t u, v, q;
+            if (f || !_in(g, p, &u, &v, &q)) {
+                uint32_t i = 0;
+                while (i < CV_MAX_LOAD && !_in(&w->at[i], p, &u, &v, &q)) i++;
+                if (i == CV_MAX_LOAD) { t += (1024 * per) >> 6; sx = 0; continue; }
+                g = &w->at[i];
+            }
+            const cv_index * const i = g->ix;
+            ox = x - u; oy = y - v; oz = z - q;
+            sx = (uint32_t)(i->grid[0] - 1) << 9; sy = (uint32_t)(i->grid[1] - 1) << 9; sz = (uint32_t)(i->grid[2] - 1) << 9;
+            nz = i->grid[2]; nyz = i->grid[1] * nz;
+            f = (const int8_t *)g->blob + i->grid_at;
+        }
+        x -= ox; y -= oy; z -= oz;
+        int32_t d = f[((x + 256) >> 9) * nyz + ((y + 256) >> 9) * nz + ((z + 256) >> 9)] << 5;
+        if (d < 600) {
+            d = _field(g, x, y, z);
+            if (d < -60) return 0;
+            if (d * 2 + 120 < clear) clear = d * 2 + 120;
+        } else d -= 300;
+        t += ((d > 250 ? d : 250) * per) >> 6;
+    }
+    return (uint32_t)clear;
+}
+
 static uint32_t
 _spot(const cv_loaded *l, vec_t p)
 {

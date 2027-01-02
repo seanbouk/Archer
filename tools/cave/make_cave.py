@@ -15,7 +15,7 @@ from scipy.spatial import cKDTree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "..", "tunnel")]
-import shape
+import make_map, shape
 from make_data import RHO, FLAME, falloff, level_words_g, rgb15_hue, sixteen, textures, norm
 
 SLOT = 384                      # patches in a slot: the most quads a chunk may have
@@ -300,12 +300,14 @@ def main():
         tour += list(path if t["a"] == now else path[::-1]); now = t["b"] if t["a"] == now else t["a"]
     for k, t in enumerate(lv.tunnels):
         if k not in seen: tour += list(t["path"][3::6])
+    # for shadows: from above, how far the nearest wall is at the most open height (32nds of a metre), half a metre apart
+    plan = A8.max(1).T
     arrays = [("int32_t", "cv_tour", q10(np.array(tour)).reshape(-1)), ("uint8_t", "cv_tour_chunk", owner[tree.query(np.array(tour) + [0, 0.7, 0])[1]]), ("uint8_t", "cv_tex", np.frombuffer(tex, np.uint8)), ("uint16_t", "cv_tex_base", base), ("uint16_t", "cv_cram", cram), ("uint8_t", "cv_level", words),
-              ("uint32_t", "cv_falloff", falloff()), ("int16_t", "cv_sin", np.round(np.sin(np.arange(5120) * 2 * np.pi / 4096) * 16384).astype(int))]
+              ("uint32_t", "cv_falloff", falloff()), ("int8_t", "cv_plan", plan.reshape(-1)), ("int16_t", "cv_sin", np.round(np.sin(np.arange(5120) * 2 * np.pi / 4096) * 16384).astype(int))]
     with open(os.path.join(out, "gen", "cave_data.h"), "w", newline="\n") as f:
         f.write("/* made by tools/cave/make_cave.py */\n#ifndef CAVE_DATA_H\n#define CAVE_DATA_H\n#include \"cave.h\"\n")
         for k, v in dict(CV_CHUNKS=len(ch), CV_SLOTS=slot.max() + 1, CV_SLOT=SLOT, CV_SHADES=MAX_SHADES, CV_BLOCK=BLOCK, CV_BLOCKS=BLOCKS, CV_MAX_CELLS=max(len(v) for v in allspots), CV_TEX_BYTES=len(tex),
-                         CV_CRAM=len(cram), CV_TOUR=len(tour), CV_DAT_BYTES=len(dat), CV_START_X=q10(start[0]), CV_START_Y=q10(start[1] + 0.2), CV_START_Z=q10(start[2]),
+                         CV_CRAM=len(cram), CV_PLAN_W=plan.shape[1], CV_PLAN_H=plan.shape[0], CV_PLAN_X=q10(lo[0]), CV_PLAN_Z=q10(lo[2]), CV_TOUR=len(tour), CV_DAT_BYTES=len(dat), CV_START_X=q10(start[0]), CV_START_Y=q10(start[1] + 0.2), CV_START_Z=q10(start[2]),
                          CV_START_YAW=int(np.arctan2(look[0], look[2]) * 2048 / np.pi)).items(): f.write(f"#define {k} {v}\n")
         f.writelines(f"extern const {t} {k}[{len(v)}];\n" for t, k, v in arrays)
         f.write("extern const cv_index cv_chunk[CV_CHUNKS];\n#endif\n")
@@ -321,6 +323,7 @@ def main():
     draw_map(lv, ch, cen, fl, owner, first, os.path.join(HERE, "..", "..", "build", "cave-map.png"))
     json.dump(dict(nodes={k: [float(x) for x in n["p"]] for k, n in lv.nodes.items()}), open(os.path.join(out, "gen", "nodes.json"), "w"))
     np.savez(os.path.join(out, "gen", "mesh.npz"), V=V, Q=Q, fl=fl, cen=cen, nrm=nrm, owner=owner)
+    make_map.make(V, Q, fl, out)
     with open(os.path.join(out, "gen", "nodes.txt"), "w", newline="\n") as f:
         for k, n in lv.nodes.items(): f.write(f"{k} {q10(n['p'][0])} {q10(n['p'][1])} {q10(n['p'][2])}\n")
     say("done")

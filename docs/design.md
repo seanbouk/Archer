@@ -447,12 +447,43 @@ This leans towards horror: the moment of darkness after each shot is where the f
 - **The two CPUs now share the work by the clock.** Each frame they time themselves and the split moves so that both finish together. That paid for the arms: the heaviest views take 29.5 to 32.7 ms in Mednafen, and 30 fps needs 33.3.
 - **Locked to 30 fps (2 Jan 2027).** On the real Saturn the cave ran at 30 nearly everywhere, and higher near walls, where a mix of 60ths and 30ths (41 fps) looked worse than a steady 30. Every frame now stays up for two fields.
 - **First run on the real Saturn (2 Jan 2027, disc 1231-2236):** boots, the whole map can be walked with no gaps or stalls, never seen below 30 fps, no flicker from sharing the work, arms the same as the emulator, black is black.
+- **The flame is puffs, left where they were made (2 Jan 2027).** Eight, rising and shrinking, each drawn three times: all the orange, then all the yellow, then all the white. So it stands up when you're still, leans when you turn or walk, and streams behind an arrow. In the bow it mostly comes along with you, or walking would put it in your face. A hit throws sparks. It can't be see-through: the Saturn's sprite chip can't blend over rock that's drawn with palettes.
+- A new arrow comes up over four frames or so, not in one.
+- **A long miss costs you.** You wait for it to land. If that turns out too harsh, drawing mid-flight could put the old one out and light a new one. Parked.
 - Known: a black sliver can show at the screen's edge when you're pressed right up against rock (pieces that reach behind the eye are dropped).
 - `saturn/play.py` presses buttons and takes pictures, for testing.
 
 **Words.** *Nock*: the notch in the arrow's tail, and fitting it to the string. *Draw*: pull. *Anchor*: where the hand stops, at the cheek. *Loose*: let go. *Shaft, head, fletching*: the arrow's stick, point and feathers. *Grip, limbs, string*: the bow's handle, its two bending halves, its cord. *Brace*: at rest, strung. *Bracer*: the guard on the bow arm. *Quiver*: holds the arrows. *Cant*: tilting the bow sideways.
 
 ---
+
+## 12. The map (2 Jan 2027)
+
+- **A button.** The outline of the floor from above, in lines, north up. Everything waits while you look. It fits itself to what you've found; the d-pad slides it.
+- **Light draws it.** A piece goes on once the flame, in the bow or in the air, has a clear line to it within 11 m. So shooting down a tunnel maps it.
+- Gaps in the outline are ways you haven't been. Blue lines are ledges: one way. Paler is higher than you, redder is lower.
+- **The cave may never cross over itself.** `make_cave.py` refuses one that does. The map needs it, and so do the shadows.
+- **The prompt** ("A MAP", bottom right) shows after 12 seconds until you've opened the map once. After that it only comes back if you've gone a minute without lighting anything new: you may be lost.
+- `tools/cave/make_map.py` makes the lines; `build/cave-lines.png` is the whole thing.
+
+## 13. Shadows from a flying arrow (2 Jan 2027)
+
+- **Only once it's left the bow.** In the bow it's by your eye, and hides its own shadows.
+- **Seen from above, a shadow is only how far the light gets in each direction.** So that's found for 256 directions, each when it's first needed, through a flat map of how far the walls are. Then each corner is one comparison. A ray for every corner looked the same and took the worst view from 34 ms to 107; this takes it to 39, standing still with the arrow stopped in the air, and real shots there average 33.5.
+- It ignores height: light from inside a low tunnel also reaches the cavern wall above its mouth. Nobody's likely to notice.
+- The bounce uses the same shadows, so light no longer leaks through rock into the next tunnel.
+- While the arrow's away, rock near you is cut a step coarser, which pays for some of it.
+
+## 14. The beginning and the end (ideas, 2 Jan 2027)
+
+Two exceptions to "one light":
+
+- **Start at the bottom of a well,** with daylight from above. It never moves, so it can be baked: a fixed amount of light on each patch and corner, fed into the same bounce. Almost free.
+- **End in a cave behind a waterfall, with a fire in it.** You put your arrow out there, scripted, with both lit for a while. A second moving light costs about as much again as the first, but a fire that stays put can be baked and flickered as one number, as Christmas Carol's was.
+- **The back of the waterfall, as scrolling see-through quads?** Sprites can't blend over our rock (see the flame). Two ways that work:
+  - **Best: make it the backdrop.** Leave a hole in the rock and put two VDP2 layers behind it, scrolling at different speeds and blended with each other. True blending, and it costs the sprite chip nothing. Rock, hands and fire all go in front of it properly.
+  - Or quads over quads: one solid sheet of water, with see-through ones on top of it. They blend with the water, not the rock. Slow over a big area, as blending takes about six times as long a pixel.
+  - Either needs a spike on the real Saturn first, as the layers compete for the same video memory as the text.
 
 ## Spike order
 
@@ -506,7 +537,7 @@ This leans towards horror: the moment of darkness after each shot is where the f
    - That was palettes mode on one CPU. **With gouraud and both CPUs** (as in spike 4 above), the worst frames are 13.0, 13.9, 16.5 and 26.0 ms of CPU at details 0-3, against 20.4, 22.3, 27.6 and 44.9 on one. The water's own light (up to 3.6 ms) is still the master's.
 6. **The first cave** (`saturn/cave`, `tools/cave`, `levels/first.txt`), in steps:
    1. **The cave, and walking: built; passes in Mednafen, not yet run on the real Saturn.** See below.
-   2. **Shooting, and shadows from the flying arrow.** First to settle: the 3D artwork, light on the hands and bow, animation and controls. **Decision point: is shooting your only light fun?**
+   2. **Shooting, and shadows from the flying arrow: built (2 Jan 2027), see §13.** Settled first: the 3D artwork, light on the hands and bow, animation and controls. **Decision point: is shooting your only light fun?**
    3. **Creatures,** then **the sound engine.**
 
    **Nodes and tunnels.** A level is a text file: nodes (a place, a radius, a height, pillars) and the tunnels between them. `tools/cave/make_cave.py` makes everything else, in half a minute.

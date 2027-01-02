@@ -50,6 +50,10 @@ typedef struct {
 /* How far the nearest rock is: negative inside it. Rock everywhere that isn't loaded. Good to 4 m. */
 int32_t cv_dist(const cv_world *w, vec_t p);
 
+/* Can a light at b be seen from a? 256 if so, 0 if rock's in the way, and between when it only just clears it. `at` is the
+ * chunk a is in. Within 32 m. Through chunks that aren't loaded, it can. */
+uint32_t cv_clear(const cv_world *w, uint32_t at, vec_t a, vec_t b);
+
 /* Which loaded chunk a place is in, and which spot of it (into *spot). Neither changes unless it has clearly moved on. */
 uint32_t cv_find(const cv_world *w, vec_t p, uint32_t *spot);
 
